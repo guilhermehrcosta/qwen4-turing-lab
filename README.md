@@ -31,22 +31,17 @@ Quer ir mais fundo e entender **por que uma engine customizada pode ser mais rá
 
 ---
 
-## Início rápido
+## Início rápido (2 comandos!)
 
 ```bash
-# 1. Diagnóstico do seu hardware + estimativa de viabilidade e tok/s (não baixa nada)
-make doctor
-
-# 2. Compila ik_llama.cpp (auto-detecta sua GPU CUDA + aplica patch Turing SM 7.5) e cria .venv
+# 1. Wizard interativo passo a passo: mede seu PC, escolhe quant + contexto (32k/64k/128k),
+#    compila o ik_llama.cpp pro seu chip (com patch SM 7.5) e baixa o modelo
 make setup
 
-# 3. Baixa Qwen4-35B-A3B + Engram em models/ (padrão: UD-IQ4_XS; ou QUANT=UD-IQ2_XXS)
-make download
-
-# 4. Conversa no terminal com telemetria ao vivo (ou use `make web` / `make full`)
-make cli
-# Quer 128k de contexto?
-make full CTX=131072
+# 2. Uso diário (já lembra quant, contexto e folga de RAM salvos!)
+make cli    # Chat TUI no terminal (troque contexto ao vivo com /config)
+make web    # Interface Web no navegador
+make full   # Web + Terminal TUI juntos
 ```
 
 > **Privacidade:** `make doctor` só lê informações locais para imprimir no seu terminal. Ele **não** envia dados para fora e **não** grava caminhos pessoais ou identificadores sensíveis no repositório.
@@ -57,15 +52,15 @@ make full CTX=131072
 
 | Comando | O que faz |
 | :--- | :--- |
-| `make doctor` | Inspeciona GPU, VRAM livre, Compute Capability, CPU (AVX2/AVX-512), RAM, NVMe e disco; estima viabilidade e `tok/s`. |
-| `make estimate` | Matriz de quantizações (`UD-IQ4_XS`, `UD-IQ3_XXS`, `UD-IQ2_XXS`, `IQ1`) com espaço em disco, RAM/VRAM, velocidade e qualidade. |
-| `make setup` *(ou `make install`)* | Clona `ik_llama.cpp`, aplica o patch SM 7.5 se necessário, compila detectando sua GPU automaticamente e cria `.venv`. |
-| `make download` | Baixa os shards do `Qwen4-35B-A3B` + Engram em `models/` (`QUANT=UD-IQ4_XS` padrão, ou `QUANT=UD-IQ2_XXS`). |
-| `make dry` | Simula as flags seguras pro seu hardware e **explica cada flag** (`CTX=65536` ou `CTX=131072`). |
-| `make cli` *(ou `make chat`)* | Abre **Chat TUI no terminal** com telemetria ao vivo (`tok/s`, `Ctx`, `VRAM`, `RAM`, `LLM mmap`) — sobe o servidor sozinho se precisar. |
+| `make setup` *(ou `make install`)* | **Wizard TUI interativo passo a passo:** diagnóstico, escolha de quant/contexto/RAM, build do `ik_llama.cpp` (+ patch SM 7.5) e download. |
+| `make config` | Abre só o menu rápido para trocar quant, contexto padrão (`32k`/`64k`/`128k`) e folga de RAM. |
+| `make cli` *(ou `make chat`)* | Abre **Chat TUI no terminal** com telemetria ao vivo (`tok/s`, `Ctx`, `VRAM`, `RAM`, `LLM mmap`) + comando `/config` para trocar contexto sem sair. |
 | `make web` | Sobe o servidor seguro (cgroup v2 + `choom` + `-dple -dexp`) e abre a interface Web no navegador. |
 | `make full` | Sobe o servidor + abre a **interface Web no navegador** + abre o **Chat TUI no terminal** ao mesmo tempo. |
 | `make server` | Sobe apenas a API local OpenAI-compatible (`127.0.0.1:8080`) em foreground. |
+| `make doctor` / `make estimate` | Diagnóstico não-interativo da máquina + matriz de quantizações vs qualidade. |
+| `make dry` | Opcional: mostra as flags geradas e explica cada uma sem subir nada. |
+| `make download` | Baixa o quant salvo no perfil em `models/` (ou `QUANT=UD-IQ2_XXS`). |
 | `make bench` | Executa benchmark reproduzível protegido (`prefill`, `decode`, VRAM e RAM) e salva JSON sanitizado em `results/`. |
 | `make quality` | Roda a bateria de 8 prompts (`eval/prompts.json`) para checar código, raciocínio, JSON e factualidade (Engram). |
 | `make compare` | Gera tabela comparativa lado a lado entre resultados em `results/`. |
@@ -121,9 +116,10 @@ qwen4-turing-lab/
 │   ├── ARCHITECTURE.md      # Arquitetura Qwen4 + por que engine customizada ganha performance
 │   └── REPLICATE_GUIDE.md   # Guia para adaptar a qualquer hardware/modelo
 ├── scripts/
+│   ├── setup_wizard.py      # Wizard TUI passo a passo (setup/install/config)
 │   ├── doctor.py            # Diagnóstico de hardware + estimativa de viabilidade e tok/s
 │   ├── run_safe.py          # Launcher seguro (ik_llama.cpp / llama.cpp) com guardrails de VRAM/RAM
-│   ├── chat_tui.py          # Chat TUI puro de terminal com telemetria ao vivo
+│   ├── chat_tui.py          # Chat TUI puro de terminal com telemetria ao vivo e /config
 │   ├── bench_baseline.py    # Benchmark reproduzível protegido (cgroup + -dple -dexp)
 │   ├── quality_eval.py      # Avaliação prática de qualidade (prompts curados)
 │   └── compare_runs.py      # Comparador de resultados (Baseline vs Custom)

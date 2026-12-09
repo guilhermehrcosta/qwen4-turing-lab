@@ -13,6 +13,7 @@ Uso tipico:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shlex
@@ -387,17 +388,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Launcher seguro com guardrails de VRAM/Engram para ik_llama.cpp e llama.cpp"
     )
-    parser.add_argument("--model", default="models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
+    parser.add_argument("--model", default="", help="Caminho do shard principal .gguf (vazio = usa quant do perfil salvo)")
     parser.add_argument("--mode", choices=["server", "cli"], default="server")
     parser.add_argument("--bin", dest="explicit_bin", default=None, help="Caminho explicito do binario")
     parser.add_argument("--engine", choices=["auto", "ik_llama.cpp", "llama.cpp"], default="auto")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--ctx", type=int, default=0, help="Sobrescreve contexto calculado automaticamente")
+    parser.add_argument("--ctx", type=int, default=0, help="Sobrescreve contexto salvo no perfil")
     parser.add_argument("--ncmoe", type=int, default=-1, help="Sobrescreve camadas MoE na CPU")
     parser.add_argument("--threads", type=int, default=0, help="Sobrescreve threads CPU (padrao: nucleos fisicos)")
     parser.add_argument("--safe-vram", action="store_true", help="Modo ultra-conservador de VRAM (evita OOM em uso paralelo)")
-    parser.add_argument("--ram-headroom", type=float, default=DEFAULT_RAM_HEADROOM_GB, help="Folga minima de RAM mantida livre pro SO (GiB, padrao: 6.0)")
+    parser.add_argument("--ram-headroom", type=float, default=-1.0, help="Folga minima de RAM livre (GiB; padrao: perfil ou 6.0)")
     parser.add_argument("--no-cgroup", action="store_true", help="Desativa teto rigido via systemd-run cgroup v2")
     parser.add_argument("--extra-args", default="", help="Flags extras opcionais")
     parser.add_argument("--allow-unsafe", action="store_true", help="Permite continuar mesmo com combinacoes bloqueadas")
@@ -408,6 +409,32 @@ def main() -> int:
     cpu = detect_cpu()
     mem = detect_memory(cpu)
     storage = detect_storage(".")
+
+    # Carrega preferencias salvas pelo make setup / make doctor / make config
+    profile_file = Path("results/.hardware_profile.json")
+    saved_profile: Dict[str, object] = {}
+    if profile_file.exists():
+        try:
+            saved_profile = json.loads(profile_file.read_text(encoding="utf-8"))
+        except Exception:
+            saved_profile = {}
+
+    # Se nao passou --ctx e ainda nao escolheu um contexto default (e e terminal interativo), pergunta 1x e salva!
+    if (
+        args.ctx <= 0
+        and (not args.dry_run)
+        and (not saved_profile.get("configured_by_user"))
+        and sys.stdin.isatty()
+    ):
+        from setup_wizard import ask_choice, build_ctx_options  # noqa: E402
+        print("\n[Configuracao inicial rapida] Qual contexto padrao voce quer salvar?")
+        ctx_opts, rec_idx = build_ctx_options(gpu.vram_free_gb, gpu.detected)
+        chosen_ctx = int(ask_choice("Contexto padrao", ctx_opts, default_idx=rec_idx))
+        saved_profile["recommended_ctx"] = chosen_ctx
+        saved_profile["configured_by_user"] = True
+        profile_file.parent.mkdir(parents=True, exist_ok=True)
+        profile_file.write_text(json.dumps(saved_profile, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"[OK] Contexto padrao {chosen_ctx} salvo em {profile_file} (altere depois com `make config` ou `/config`).\n")
 
     binary, bin_source = find_binary(args.mode, args.explicit_bin)
     supported_flags, detected_engine = inspect_supported_flags(binary)
@@ -422,10 +449,20 @@ def main() -> int:
     budget = compute_safe_budget(gpu, mem, args.safe_vram)
     ngl = int(budget["ngl"])
     n_cpu_moe = args.ncmoe if args.ncmoe >= 0 else int(budget["n_cpu_moe"])
-    ctx_size = args.ctx if args.ctx > 0 else int(budget["ctx_size"])
+    saved_ctx = int(saved_profile.get("recommended_ctx", 0) or 0)
+    ctx_size = args.ctx if args.ctx > 0 else (saved_ctx if saved_ctx > 0 else int(budget["ctx_size"]))
+    ram_headroom = (
+        args.ram_headroom
+        if args.ram_headroom >= 0
+        else float(saved_profile.get("ram_headroom_gb", DEFAULT_RAM_HEADROOM_GB) or DEFAULT_RAM_HEADROOM_GB)
+    )
     threads = args.threads if args.threads > 0 else max(1, cpu.physical_cores)
     extra_list = shlex.split(args.extra_args) if args.extra_args.strip() else []
-    model_path = Path(args.model)
+    if args.model:
+        model_path = Path(args.model)
+    else:
+        q = str(saved_profile.get("recommended_quant", "UD-IQ4_XS") or "UD-IQ4_XS")
+        model_path = Path(f"models/{q}/Qwen4-35B-A3B-{q}-00001-of-00002.gguf")
 
     warnings, errors = check_guardrails(
         gpu, mem, storage, model_path, ctx_size, extra_list, args.allow_unsafe
@@ -484,7 +521,7 @@ def main() -> int:
             ("choom -n +900 --", "GUARDRAIL SO: protege seu tmux/terminal/desktop caso o OOM killer precise atuar (mata so o LLM)."),
         )
 
-    ram_cap_gib = int(max(4.0, mem.ram_available_gb - args.ram_headroom))
+    ram_cap_gib = int(max(4.0, mem.ram_available_gb - ram_headroom))
     ram_high_gib = max(4, ram_cap_gib - 2)
     if (not args.no_cgroup) and supports_systemd_memory_cap():
         exec_cmd = [
@@ -503,7 +540,7 @@ def main() -> int:
             0,
             (
                 f"cgroup MemoryMax={ram_cap_gib}G (Swap=0)",
-                f"GUARDRAIL KERNEL: teto rigido de RAM garantindo ~{args.ram_headroom:.0f} GiB livres pro sistema (zero swap).",
+                f"GUARDRAIL KERNEL: teto rigido de RAM garantindo ~{ram_headroom:.0f} GiB livres pro sistema (zero swap).",
             ),
         )
 

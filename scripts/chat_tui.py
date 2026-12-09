@@ -33,6 +33,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from doctor import detect_gpu  # noqa: E402
+from setup_wizard import PROFILE_PATH, ask_choice, build_ctx_options  # noqa: E402
+
 
 # Cores ANSI basicas (funcionam bem em qualquer terminal / tmux)
 C_RESET = "\033[0m"
@@ -345,6 +352,79 @@ def open_in_browser(url: str) -> None:
         )
 
 
+def load_saved_profile() -> Dict[str, Any]:
+    if PROFILE_PATH.exists():
+        try:
+            return json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def save_profile_fields(updates: Dict[str, Any]) -> Dict[str, Any]:
+    prof = load_saved_profile()
+    prof.update(updates)
+    PROFILE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PROFILE_PATH.write_text(json.dumps(prof, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return prof
+
+
+def start_managed_server(model: str, port: int, ctx: int) -> subprocess.Popen:
+    log_path = Path("results/_tui_server.log")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_file = open(log_path, "w", encoding="utf-8")
+    srv_cmd = [
+        sys.executable,
+        str(SCRIPT_DIR / "run_safe.py"),
+        "--port",
+        str(port),
+    ]
+    if model:
+        srv_cmd.extend(["--model", model])
+    if ctx > 0:
+        srv_cmd.extend(["--ctx", str(ctx)])
+    return subprocess.Popen(srv_cmd, stdout=log_file, stderr=subprocess.STDOUT)
+
+
+def stop_managed_server(proc: Optional[subprocess.Popen]) -> None:
+    if proc is None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        proc.kill()
+
+
+def interactive_config_menu(current_ctx: int) -> Tuple[Optional[int], Optional[float]]:
+    """Permite trocar contexto padrao e folga de RAM direto da TUI."""
+    gpu = detect_gpu()
+    print(f"\n{C_BOLD}{C_CYAN}[Configuracao rapida]{C_RESET}")
+    ctx_opts, rec_idx = build_ctx_options(gpu.vram_free_gb, gpu.detected)
+    # Marca a opcao atual como padrao no menu, se estiver na lista
+    for i, (k, _) in enumerate(ctx_opts):
+        if int(k) == current_ctx:
+            rec_idx = i
+            break
+    new_ctx = int(ask_choice("Novo contexto padrao", ctx_opts, default_idx=rec_idx))
+
+    ram_opts = [
+        ("6.0", "6 GB livres (padrao seguro)"),
+        ("4.0", "4 GB livres (mais cache mmap)"),
+        ("8.0", "8 GB livres (multitarefa pesada)"),
+    ]
+    new_ram = float(ask_choice("Folga minima de RAM", ram_opts, default_idx=0))
+    save_profile_fields(
+        {
+            "recommended_ctx": new_ctx,
+            "ram_headroom_gb": new_ram,
+            "configured_by_user": True,
+        }
+    )
+    print(f"{C_GREEN}[OK] Salvo: contexto={new_ctx}, folga RAM={new_ram:.0f} GB.{C_RESET}")
+    return new_ctx, new_ram
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Chat TUI puro de terminal com telemetria ao vivo")
     parser.add_argument("--url", default="http://127.0.0.1:8080", help="Base URL do llama-server local")
@@ -353,40 +433,36 @@ def main() -> int:
     parser.add_argument("--think", action="store_true", help="Inicia com modo de raciocinio (<think>) ligado")
     parser.add_argument("--ensure-server", action="store_true", help="Sobe o servidor seguro automaticamente se nao estiver no ar")
     parser.add_argument("--open-browser", action="store_true", help="Abre tambem a interface web no navegador")
-    parser.add_argument("--model", default="models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
-    parser.add_argument("--ctx", type=int, default=65536)
+    parser.add_argument("--model", default="", help="Vazio = usa quant salvo no perfil")
+    parser.add_argument("--ctx", type=int, default=0, help="0 = usa o contexto salvo no perfil")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
 
     base_url = args.url.rstrip("/")
     opener = make_opener(base_url)
     spawned_proc: Optional[subprocess.Popen] = None
+    saved_prof = load_saved_profile()
+    effective_ctx = args.ctx
 
     # Verifica se o servidor ja esta no ar; se --ensure-server, sobe automaticamente
     server_up = wait_for_health(opener, base_url, timeout_s=1.0)
     if not server_up and args.ensure_server:
-        print(f"{C_DIM}[INFO] Subindo servidor seguro (ctx={args.ctx}) em {base_url}...{C_RESET}")
-        log_path = Path("results/_tui_server.log")
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_file = open(log_path, "w", encoding="utf-8")
-        spawned_proc = subprocess.Popen(
-            [
-                sys.executable,
-                str(Path(__file__).resolve().parent / "run_safe.py"),
-                "--model",
-                args.model,
-                "--port",
-                str(args.port),
-                "--ctx",
-                str(args.ctx),
-            ],
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-        )
+        # Se o usuario ainda nao definiu um contexto padrao e nao passou CTX=, pergunta 1x e salva!
+        if effective_ctx <= 0 and (not saved_prof.get("configured_by_user")) and sys.stdin.isatty():
+            gpu = detect_gpu()
+            print(f"\n{C_BOLD}{C_CYAN}[Primeira execucao]{C_RESET} Escolha seu contexto padrao (pode mudar depois com /config):")
+            ctx_opts, rec_idx = build_ctx_options(gpu.vram_free_gb, gpu.detected)
+            effective_ctx = int(ask_choice("Contexto padrao", ctx_opts, default_idx=rec_idx))
+            save_profile_fields({"recommended_ctx": effective_ctx, "configured_by_user": True})
+            print(f"{C_GREEN}[OK] Contexto padrao {effective_ctx} salvo.{C_RESET}")
+
+        ctx_label = str(effective_ctx) if effective_ctx > 0 else str(saved_prof.get("recommended_ctx", "auto"))
+        print(f"{C_DIM}[INFO] Subindo servidor seguro (ctx={ctx_label}) em {base_url}...{C_RESET}")
+        spawned_proc = start_managed_server(args.model, args.port, effective_ctx)
         server_up = wait_for_health(opener, base_url, timeout_s=45.0)
         if not server_up:
             print(f"{C_RED}[ERRO] O servidor nao respondeu a tempo. Veja results/_tui_server.log.{C_RESET}")
-            spawned_proc.terminate()
+            stop_managed_server(spawned_proc)
             return 1
     elif not server_up:
         print(f"{C_RED}[ERRO] Servidor local nao encontrado em {base_url}.{C_RESET}")
@@ -407,7 +483,7 @@ def main() -> int:
     header_w = max(40, min(100, cols - 1))
     print(f"\n{C_BOLD}{C_CYAN}qwen4-turing-lab — Terminal Chat TUI{C_RESET}")
     for hline in pack_blocks(
-        [f"{C_DIM}Modelo: {model_name}{C_RESET}", f"{C_DIM}Endpoint: {base_url}{C_RESET}", f"{C_DIM}/think on|off  /stats  /clear  /quit{C_RESET}"],
+        [f"{C_DIM}Modelo: {model_name}{C_RESET}", f"{C_DIM}Endpoint: {base_url}{C_RESET}", f"{C_DIM}/config  /think on|off  /stats  /clear  /quit{C_RESET}"],
         header_w,
     ):
         print(hline)
@@ -440,8 +516,27 @@ def main() -> int:
                 think_on = low.endswith("on")
                 print(f"{C_YELLOW}[INFO] Modo thinking (<think>): {'ON' if think_on else 'OFF'}.{C_RESET}")
                 continue
+            if low in ("/config", "/ctx"):
+                new_ctx, _ = interactive_config_menu(ctx_total)
+                if new_ctx and new_ctx != ctx_total:
+                    if spawned_proc is not None:
+                        print(f"{C_DIM}[INFO] Reiniciando servidor com contexto={new_ctx}...{C_RESET}")
+                        stop_managed_server(spawned_proc)
+                        time.sleep(1.0)
+                        spawned_proc = start_managed_server(args.model, args.port, new_ctx)
+                        if wait_for_health(opener, base_url, timeout_s=45.0):
+                            model_name, ctx_total = fetch_server_info(opener, base_url)
+                            messages.clear()
+                            ctx_used = 0
+                            print(f"{C_GREEN}[OK] Servidor recarregado em ctx={ctx_total:,}!{C_RESET}")
+                        else:
+                            print(f"{C_RED}[ERRO] Falha ao reiniciar servidor em ctx={new_ctx}.{C_RESET}")
+                    else:
+                        print(f"{C_YELLOW}[INFO] Novo contexto salvo ({new_ctx:,}). Reinicie o servidor externo para aplicar.{C_RESET}")
+                print(render_telemetry_bar(ctx_used, ctx_total, last_pp, last_tg, think_on))
+                continue
             if low == "/help":
-                print(f"{C_DIM}Comandos: /think on | /think off | /stats | /clear | /quit{C_RESET}")
+                print(f"{C_DIM}Comandos: /config (ou /ctx) | /think on | /think off | /stats | /clear | /quit{C_RESET}")
                 continue
 
             messages.append({"role": "user", "content": user_input})
@@ -474,11 +569,7 @@ def main() -> int:
     finally:
         if spawned_proc is not None:
             print(f"{C_DIM}Encerrando servidor local iniciado por esta sessao...{C_RESET}")
-            spawned_proc.terminate()
-            try:
-                spawned_proc.wait(timeout=5)
-            except Exception:
-                spawned_proc.kill()
+            stop_managed_server(spawned_proc)
         else:
             print(f"{C_DIM}Ate mais! (O servidor em {base_url} continua ativo.){C_RESET}")
     return 0

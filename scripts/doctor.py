@@ -514,9 +514,14 @@ def print_estimate_table(estimates: List[dict]) -> None:
 
 
 def build_profile_summary(
-    gpu: GPUInfo, mem: MemoryInfo, storage: StorageInfo, tools: Dict[str, bool], estimates: List[dict]
+    gpu: GPUInfo,
+    mem: MemoryInfo,
+    storage: StorageInfo,
+    tools: Dict[str, bool],
+    estimates: List[dict],
+    ctx_override: int = 0,
 ) -> dict:
-    """Gera perfil sanitizado salvo em results/.hardware_profile.json para guiar make setup/download."""
+    """Gera perfil sanitizado salvo em results/.hardware_profile.json para guiar setup/download/cli/web."""
     viable = [e for e in estimates if e["status"] in ("RECOMENDADO", "VIAVEL", "APERTADO")]
     recommended_quant = viable[0]["quant"].split()[0] if viable else "UD-IQ2_XXS"
     feasible = len(viable) > 0 and storage.storage_class != "HDD"
@@ -526,10 +531,15 @@ def build_profile_summary(
     else:
         cuda_arch = "cpu"
 
-    if gpu.detected and gpu.vram_gb >= 11.0:
+    # Maior contexto seguro mantendo ~1.0 GB+ de folga pro monitor/browser (KV Q8_0 em >= 64k)
+    if ctx_override > 0:
+        rec_ctx = ctx_override
+    elif gpu.detected and gpu.vram_free_gb >= 5.0:
+        rec_ctx = 131072
+    elif gpu.detected and gpu.vram_free_gb >= 4.0:
         rec_ctx = 65536
-    elif gpu.detected and gpu.vram_gb >= 5.5:
-        rec_ctx = 65536
+    elif gpu.detected and gpu.vram_free_gb >= 3.2:
+        rec_ctx = 32768
     else:
         rec_ctx = 8192
 
@@ -572,6 +582,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Diagnostico e estimativa de viabilidade para Qwen4-35B-A3B")
     parser.add_argument("--mode", choices=["doctor", "estimate"], default="doctor")
     parser.add_argument("--json", action="store_true", help="Emite JSON sanitizado (sem dados pessoais)")
+    parser.add_argument("--ctx", type=int, default=0, help="Fixa um contexto padrao especifico no perfil salvo")
     parser.add_argument("--no-save", action="store_true", help="Nao salva results/.hardware_profile.json")
     args = parser.parse_args()
 
@@ -581,7 +592,7 @@ def main() -> int:
     storage = detect_storage(".")
     tools = detect_toolchain()
     estimates = [estimate_quant(p, gpu, cpu, mem, storage) for p in QUANT_PROFILES]
-    profile_summary = build_profile_summary(gpu, mem, storage, tools, estimates)
+    profile_summary = build_profile_summary(gpu, mem, storage, tools, estimates, ctx_override=args.ctx)
 
     if not args.no_save and args.mode == "doctor":
         save_hardware_profile(profile_summary)
@@ -609,10 +620,10 @@ def main() -> int:
     print_doctor(gpu, cpu, mem, storage, tools, estimates)
     if not args.no_save:
         print(
-            f"\n[OK] Perfil de viabilidade salvo em results/.hardware_profile.json "
-            f"(quant sugerido: {profile_summary['recommended_quant']} | CUDA_ARCH={profile_summary['recommended_cuda_arch']})."
+            f"\n[OK] Perfil salvo em results/.hardware_profile.json "
+            f"(quant={profile_summary['recommended_quant']} | CUDA_ARCH={profile_summary['recommended_cuda_arch']} | ctx={profile_summary['recommended_ctx']})."
         )
-        print("     Proximo passo: make setup  (ou make download se ja compilou).")
+        print("     `make cli`, `make web` e `make full` ja usam esse perfil automaticamente!")
     return 0
 
 
