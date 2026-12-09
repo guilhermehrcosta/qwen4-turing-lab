@@ -38,6 +38,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from doctor import detect_gpu  # noqa: E402
+from run_safe import find_free_port, is_port_free  # noqa: E402
 from setup_wizard import PROFILE_PATH, ask_choice, build_ctx_options  # noqa: E402
 
 
@@ -327,15 +328,24 @@ def stream_chat_completion(
     return clean_content, prefill_tps, decode_tps, total_ctx_tokens
 
 
+def is_our_llama_server(opener: urllib.request.OpenerDirector, base_url: str) -> bool:
+    """Confirma que o servico respondendo na porta e um llama-server (nao Spring/Node/etc)."""
+    try:
+        with opener.open(f"{base_url}/health", timeout=1.0) as r:
+            if r.status != 200:
+                return False
+            body = json.loads(r.read().decode("utf-8", errors="replace"))
+            return isinstance(body, dict) and ("slots_idle" in body or body.get("status") in ("ok", "loading model"))
+    except Exception:
+        return False
+
+
 def wait_for_health(opener: urllib.request.OpenerDirector, base_url: str, timeout_s: float = 45.0) -> bool:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        try:
-            with opener.open(f"{base_url}/health", timeout=1) as r:
-                if r.status == 200:
-                    return True
-        except Exception:
-            time.sleep(0.4)
+        if is_our_llama_server(opener, base_url):
+            return True
+        time.sleep(0.4)
     return False
 
 
@@ -435,7 +445,7 @@ def interactive_config_menu(current_ctx: int) -> Tuple[Optional[int], Optional[f
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Chat TUI puro de terminal com telemetria ao vivo")
-    parser.add_argument("--url", default="http://127.0.0.1:8080", help="Base URL do llama-server local")
+    parser.add_argument("--url", default="", help="Base URL explicita (vazio = auto 127.0.0.1:<porta>)")
     parser.add_argument("--temp", type=float, default=0.6, help="Temperatura de geracao (padrao: 0.6)")
     parser.add_argument("--max-tokens", type=int, default=2048, help="Maximo de tokens por resposta")
     parser.add_argument("--think", action="store_true", help="Inicia com modo de raciocinio (<think>) ligado")
@@ -443,18 +453,27 @@ def main() -> int:
     parser.add_argument("--open-browser", action="store_true", help="Abre tambem a interface web no navegador")
     parser.add_argument("--model", default="", help="Vazio = usa quant salvo no perfil")
     parser.add_argument("--ctx", type=int, default=0, help="0 = usa o contexto salvo no perfil")
-    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--port", type=int, default=0, help="0 = porta do perfil (8080) ou proxima livre")
     args = parser.parse_args()
 
-    base_url = args.url.rstrip("/")
+    saved_prof = load_saved_profile()
+    active_port = args.port if args.port > 0 else int(saved_prof.get("preferred_port", 8080) or 8080)
+    base_url = args.url.rstrip("/") if args.url else f"http://127.0.0.1:{active_port}"
     opener = make_opener(base_url)
     spawned_proc: Optional[subprocess.Popen] = None
-    saved_prof = load_saved_profile()
     effective_ctx = args.ctx
 
-    # Verifica se o servidor ja esta no ar; se --ensure-server, sobe automaticamente
-    server_up = wait_for_health(opener, base_url, timeout_s=1.0)
+    # Verifica se ja existe um llama-server NOSSO na porta; se a porta estiver ocupada por
+    # outro app (ex: Docker/Node/Java na 8080), pula automaticamente para a proxima porta livre!
+    server_up = is_our_llama_server(opener, base_url)
     if not server_up and args.ensure_server:
+        if (not args.url) and (not is_port_free(active_port)):
+            new_port = find_free_port(active_port + 1)
+            print(f"{C_YELLOW}[INFO] Porta {active_port} ocupada por outro servico — usando porta livre {new_port}.{C_RESET}")
+            active_port = new_port
+            base_url = f"http://127.0.0.1:{active_port}"
+            opener = make_opener(base_url)
+
         # Se o usuario ainda nao definiu um contexto padrao e nao passou CTX=, pergunta 1x e salva!
         if effective_ctx <= 0 and (not saved_prof.get("configured_by_user")) and sys.stdin.isatty():
             gpu = detect_gpu()
@@ -466,7 +485,7 @@ def main() -> int:
 
         ctx_label = str(effective_ctx) if effective_ctx > 0 else str(saved_prof.get("recommended_ctx", "auto"))
         print(f"{C_DIM}[INFO] Subindo servidor seguro (ctx={ctx_label}) em {base_url}...{C_RESET}")
-        spawned_proc = start_managed_server(args.model, args.port, effective_ctx)
+        spawned_proc = start_managed_server(args.model, active_port, effective_ctx)
         server_up = wait_for_health(opener, base_url, timeout_s=45.0)
         if not server_up:
             print(f"{C_RED}[ERRO] O servidor nao respondeu a tempo. Veja results/_tui_server.log.{C_RESET}")
@@ -531,7 +550,7 @@ def main() -> int:
                         print(f"{C_DIM}[INFO] Reiniciando servidor com contexto={new_ctx}...{C_RESET}")
                         stop_managed_server(spawned_proc)
                         time.sleep(1.0)
-                        spawned_proc = start_managed_server(args.model, args.port, new_ctx)
+                        spawned_proc = start_managed_server(args.model, active_port, new_ctx)
                         if wait_for_health(opener, base_url, timeout_s=45.0):
                             model_name, ctx_total = fetch_server_info(opener, base_url)
                             messages.clear()

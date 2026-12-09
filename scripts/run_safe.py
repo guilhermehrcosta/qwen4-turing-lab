@@ -18,6 +18,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +33,23 @@ from doctor import CPUInfo, GPUInfo, MemoryInfo, StorageInfo, detect_cpu, detect
 
 
 QWEN4_TOTAL_LAYERS = 40
+
+
+def is_port_free(port: int, host: str = "127.0.0.1") -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((host, port))
+            return True
+        except OSError:
+            return False
+
+
+def find_free_port(preferred: int, host: str = "127.0.0.1", max_tries: int = 50) -> int:
+    for p in range(preferred, preferred + max_tries):
+        if is_port_free(p, host):
+            return p
+    return preferred
 
 
 def find_binary(mode: str, explicit_bin: Optional[str]) -> Tuple[Optional[str], str]:
@@ -393,7 +411,8 @@ def main() -> int:
     parser.add_argument("--bin", dest="explicit_bin", default=None, help="Caminho explicito do binario")
     parser.add_argument("--engine", choices=["auto", "ik_llama.cpp", "llama.cpp"], default="auto")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--port", type=int, default=0, help="0 = usa porta do perfil (padrao 8080) ou proxima livre")
+    parser.add_argument("--open-browser", action="store_true", help="Abre a interface Web na porta real assim que o servidor subir")
     parser.add_argument("--ctx", type=int, default=0, help="Sobrescreve contexto salvo no perfil")
     parser.add_argument("--ncmoe", type=int, default=-1, help="Sobrescreve camadas MoE na CPU")
     parser.add_argument("--threads", type=int, default=0, help="Sobrescreve threads CPU (padrao: nucleos fisicos)")
@@ -468,6 +487,15 @@ def main() -> int:
         gpu, mem, storage, model_path, ctx_size, extra_list, args.allow_unsafe
     )
 
+    # Resolve porta: perfil/CLI -> se ocupada por outro processo, pega a proxima livre!
+    requested_port = args.port if args.port > 0 else int(saved_profile.get("preferred_port", 8080) or 8080)
+    effective_port = requested_port
+    if args.mode == "server" and (not args.dry_run) and (not is_port_free(requested_port, args.host)):
+        effective_port = find_free_port(requested_port + 1, args.host)
+        warnings.append(
+            f"Porta {requested_port} ja esta em uso por outro servico — alternando automaticamente para porta livre {effective_port}."
+        )
+
     binary_display = binary or (
         f"third_party/{engine_kind}/build/bin/{'llama-server' if args.mode == 'server' else 'llama-cli'}"
     )
@@ -478,7 +506,7 @@ def main() -> int:
         model_path=model_path,
         mode=args.mode,
         host=args.host,
-        port=args.port,
+        port=effective_port,
         gpu=gpu,
         cpu=cpu,
         ngl=ngl,
@@ -565,7 +593,32 @@ def main() -> int:
         print("Baixe com: make download (ou veja opcoes em: make download-help)")
         return 1
 
-    print("\n[INFO] Iniciando execucao segura (Ctrl+C para encerrar)...", flush=True)
+    if args.open_browser and args.mode == "server":
+        url = f"http://{args.host}:{effective_port}"
+        if (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("xdg-open"):
+            # Dispara helper leve em sessao separada que espera /health na porta real e abre o browser
+            wait_open = (
+                "import time, urllib.request, subprocess; "
+                "op = urllib.request.build_opener(urllib.request.ProxyHandler({})); "
+                f"url = {url!r}; "
+                "ok = False\n"
+                "for _ in range(90):\n"
+                "  try:\n"
+                "    r = op.open(url + '/health', timeout=1)\n"
+                "    if r.status == 200: ok = True; break\n"
+                "  except Exception: time.sleep(0.5)\n"
+                "if ok: subprocess.Popen(['xdg-open', url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            )
+            subprocess.Popen(
+                [sys.executable, "-c", wait_open],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        else:
+            print(f"[INFO] Interface Web disponivel em: {url}")
+
+    print(f"\n[INFO] Iniciando execucao segura em http://{args.host}:{effective_port} (Ctrl+C para encerrar)...", flush=True)
     # Usa os.execvp para substituir o processo Python diretamente pelo comando,
     # garantindo propagacao limpa de Ctrl+C / SIGTERM sem deixar filhos orfaos.
     os.execvp(exec_cmd[0], exec_cmd)

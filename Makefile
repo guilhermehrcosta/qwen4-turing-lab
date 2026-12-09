@@ -2,9 +2,9 @@ PYTHON ?= python3
 QUANT ?=
 MODEL ?=
 CTX ?= 0
-PORT ?= 8080
+PORT ?= 0
 LABEL ?= baseline-ik-llama
-API_URL ?= http://127.0.0.1:$(PORT)/v1/chat/completions
+API_URL ?= http://127.0.0.1:8080/v1/chat/completions
 NGL ?= 99
 NCMOE ?= 40
 FORCE ?= 0
@@ -80,7 +80,6 @@ server:
 
 cli:
 	@$(PYTHON) scripts/chat_tui.py \
-		--url "http://127.0.0.1:$(PORT)" \
 		--model "$(MODEL)" \
 		--port "$(PORT)" \
 		--ctx "$(CTX)" \
@@ -90,7 +89,6 @@ chat: cli
 
 full:
 	@$(PYTHON) scripts/chat_tui.py \
-		--url "http://127.0.0.1:$(PORT)" \
 		--model "$(MODEL)" \
 		--port "$(PORT)" \
 		--ctx "$(CTX)" \
@@ -98,11 +96,7 @@ full:
 		--open-browser
 
 web:
-	@echo "[INFO] Subindo servidor em http://127.0.0.1:$(PORT) e abrindo navegador..."
-	@(sleep 6 && if [ -n "$$DISPLAY$$WAYLAND_DISPLAY" ] && command -v xdg-open >/dev/null 2>&1; then \
-		nohup xdg-open "http://127.0.0.1:$(PORT)" >/dev/null 2>&1 & \
-	fi) &
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)"
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --open-browser
 
 bench: bench-baseline
 
