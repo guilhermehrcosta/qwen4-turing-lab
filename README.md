@@ -190,6 +190,15 @@ make web    # Starts safe server and opens built-in Web UI in your browser
 make full   # Opens Web UI + Terminal TUI together
 ```
 
+**Lighter models (no 30 GB download):** if Qwen4-35B is too heavy for your machine (e.g. a 16 GB Mac or a small GPU), run any smaller GGUF from Hugging Face with the same launcher. A Qwen3.5 9B in `Q4_K_M` is a ~5.7 GB download:
+
+```bash
+make download REPO=unsloth/Qwen3.5-9B-GGUF FILE=Qwen3.5-9B-Q4_K_M.gguf
+make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
+```
+
+Need disk space? `make list-models` shows what is downloaded, and `make clean-models NAME=UD-IQ4_XS` frees the ~30 GB Qwen4 quant (asks for confirmation first). See [Running other GGUF models](#running-other-gguf-models-eg-a-9b-that-fits-a-16-gb-mac) for how the generic mode works.
+
 ---
 
 ## macOS (Apple Silicon) Support
@@ -243,6 +252,8 @@ make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
 | `make full` | Launches both the browser Web UI and the terminal TUI against the same local server. |
 | `make server` | Runs only the OpenAI-compatible local API (`127.0.0.1:8080`) in the foreground. |
 | `make download` | Downloads the configured Qwen4 quant, or any GGUF with `REPO=<org/repo> FILE=<file.gguf>`. |
+| `make list-models` | Lists the models downloaded in `models/` and their disk usage. |
+| `make clean-models` | Deletes every model in `models/`, or just one with `NAME=<folder>`. Asks `[s/N]` first (`YES=1` skips). |
 | `make doctor` / `make estimate` | Non-interactive hardware diagnostics and quantization feasibility table. |
 | `make dry` | Prints the exact safe command and explains every flag without launching anything. |
 | `make bench` | Runs the cgroup-protected reproducible benchmark (`prefill`, `decode`, VRAM, RAM). |
