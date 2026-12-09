@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -134,7 +135,7 @@ def render_stepper(steps: List[str], current_idx: int, width: Optional[int] = No
 
 
 def read_key() -> str:
-    """Le uma tecla em modo raw (suporta setas ↑/↓, Enter, Esc, Ctrl+C, j/k, 1-9)."""
+    """Le uma tecla em modo raw (suporta setas ↑/↓/←/→, Enter, Esc puro, Ctrl+C, j/k, 1-9)."""
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     try:
@@ -144,20 +145,30 @@ def read_key() -> str:
             return "CTRL_C"
         if ch in (b"\r", b"\n"):
             return "ENTER"
+        if ch in (b"\x7f", b"\x08"):
+            return "BACKSPACE"
         if ch == b"\x1b":
-            # Checa se ha sequencia de seta (\x1b[A / \x1b[B)
-            os.set_blocking(fd, False)
-            try:
-                rest = os.read(fd, 2)
-            except BlockingIOError:
-                rest = b""
-            finally:
-                os.set_blocking(fd, True)
-            if rest == b"[A":
-                return "UP"
-            if rest == b"[B":
-                return "DOWN"
-            return "ESC"
+            # Espera ate 30ms por bytes extras de sequencia CSI/SS3 (crucial no tmux/SSH)
+            rlist, _, _ = select.select([fd], [], [], 0.03)
+            if not rlist:
+                return "ESC"
+            seq = os.read(fd, 1)
+            if seq in (b"[", b"O"):
+                r2, _, _ = select.select([fd], [], [], 0.03)
+                if r2:
+                    code = os.read(fd, 1)
+                    if code == b"A":
+                        return "UP"
+                    if code == b"B":
+                        return "DOWN"
+                    if code == b"C":
+                        return "RIGHT"
+                    if code == b"D":
+                        return "LEFT"
+                    # Drena eventual resto de sequencia (ex: Home/End/PgUp/PgDn \x1b[5~)
+                    while select.select([fd], [], [], 0.005)[0]:
+                        os.read(fd, 1)
+            return "IGNORE"
         return ch.decode("utf-8", errors="ignore")
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
@@ -250,6 +261,8 @@ def tui_select(
                 return options[sel][0]
             elif key in ("CTRL_C", "ESC", "q", "Q"):
                 raise KeyboardInterrupt()
+            elif key in ("LEFT", "RIGHT", "IGNORE", "BACKSPACE"):
+                continue
             elif key.isdigit():
                 n = int(key)
                 if 1 <= n <= len(options):
