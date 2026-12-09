@@ -4,6 +4,23 @@
 
 ---
 
+## Quick Start
+
+```bash
+git clone https://github.com/luisfelrib/qwen4-turing-lab.git
+cd qwen4-turing-lab
+make setup   # wizard: hardware check, quant/context picker, SM 7.5 build, model download (~30 GB)
+make chat    # terminal chat — starts and stops the local server for you
+```
+
+![make chat answering a question at 128K context on a GTX 1660 SUPER](docs/assets/make-chat-128k.gif)
+
+*Real `make chat` session at 128K context on the 6 GB GTX 1660 SUPER (warm page cache; model-load wait trimmed, token streaming is real time).*
+
+Prerequisites (Ubuntu/Debian): `sudo apt install -y cmake ninja-build nvidia-cuda-toolkit libcurl4-openssl-dev`. Prefer a browser? `make web` opens the built-in Web UI, `make full` runs both.
+
+---
+
 ## Why This Project Exists
 
 Inspired by bare-metal edge experiments running `Qwen4-35B-A3B` on phones (e.g., streaming the 11.5 GB Engram table directly from flash storage), this repository is an **open, reproducible engineering lab** for modest desktop hardware:
@@ -160,26 +177,6 @@ VRAM: 4.56/6.0GB (1.06GB free)  |  RAM: 5.3/31.2GB (25.9GB free)  |  LLM: 2.1GB 
 │                                                                            │
 │ ←/→/Tab trocar aba   ↑/↓ opcao   Enter salvar & aplicar   Esc cancelar     │
 ╰────────────────────────────────────────────────────────────────────────────╯
-```
-
----
-
-## Quick Start (2 Commands)
-
-**Prerequisites (Ubuntu/Debian):**
-```bash
-sudo apt update && sudo apt install -y cmake ninja-build nvidia-cuda-toolkit libcurl4-openssl-dev
-```
-
-**Install & Run:**
-```bash
-# 1. Interactive wizard: hardware check, quant & context picker, SM 7.5 build, and model download
-make setup
-
-# 2. Daily usage (remembers your saved quant, context, RAM headroom, and port)
-make cli    # Pure terminal chat TUI (auto-starts & stops local server cleanly)
-make web    # Starts safe server and opens built-in Web UI in your browser
-make full   # Opens Web UI + Terminal TUI together
 ```
 
 ---
