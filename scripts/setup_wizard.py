@@ -357,52 +357,137 @@ def is_model_downloaded(quant: str) -> bool:
     return shard1.exists() and shard2.exists()
 
 
-def run_build_step(cuda_arch: str) -> bool:
+def render_progress_bar(pct: int, width: int = 32) -> str:
+    pct = max(0, min(100, pct))
+    filled = int((pct / 100.0) * width)
+    return f"{C_GREEN}{'█' * filled}{C_DIM}{'░' * (width - filled)}{C_RESET} {C_BOLD}{pct:>3d}%{C_RESET}"
+
+
+def format_apt_missing(gpu_detected: bool, tools: Dict[str, bool]) -> Tuple[List[str], List[str]]:
+    """Retorna (checklist_str_list, apt_packages_faltando)."""
+    checks: List[str] = []
+    apt_pkgs: List[str] = []
+
+    def badge(name: str, ok: bool, pkg: Optional[str] = None) -> str:
+        if not ok and pkg:
+            apt_pkgs.append(pkg)
+        return f"{C_GREEN}✓ {name}{C_RESET}" if ok else f"{C_RED}✗ {name}{C_RESET}"
+
+    checks.append(badge("git", tools.get("git", False), "git"))
+    checks.append(badge("g++", tools.get("g++", False), "build-essential"))
+    checks.append(badge("cmake", tools.get("cmake", False), "cmake"))
+    checks.append(badge("ninja", tools.get("ninja", False), "ninja-build"))
+    if gpu_detected:
+        checks.append(badge("nvcc(CUDA)", tools.get("nvcc", False), "nvidia-cuda-toolkit"))
+    return checks, apt_pkgs
+
+
+def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
     if not shutil.which("cmake"):
-        print(f"  {C_RED}[ERRO]{C_RESET} `cmake` nao instalado. Rode no Ubuntu/Debian:")
-        print("    sudo apt update && sudo apt install -y cmake ninja-build nvidia-cuda-toolkit libcurl4-openssl-dev")
+        print(
+            render_panel(
+                "Pre-requisito ausente: cmake",
+                [
+                    f"{C_RED}✗ `cmake` nao foi encontrado no PATH.{C_RESET}",
+                    "",
+                    "Instale no Ubuntu/Debian:",
+                    f"  {C_BOLD}sudo apt update && sudo apt install -y cmake ninja-build nvidia-cuda-toolkit libcurl4-openssl-dev{C_RESET}",
+                ],
+                border_color=C_RED,
+            )
+        )
         return False
 
     if cuda_arch != "cpu" and not shutil.which("nvcc"):
-        print(f"  {C_YELLOW}[AVISO]{C_RESET} `nvcc` (CUDA Toolkit) nao encontrado. Instale `nvidia-cuda-toolkit` ou use CPU.")
+        print(
+            render_panel(
+                "Pre-requisito ausente: CUDA Toolkit (nvcc)",
+                [
+                    f"{C_YELLOW}! GPU NVIDIA detectada, mas `nvcc` nao esta instalado.{C_RESET}",
+                    "",
+                    "Instale no Ubuntu/Debian:",
+                    f"  {C_BOLD}sudo apt update && sudo apt install -y nvidia-cuda-toolkit{C_RESET}",
+                ],
+                border_color=C_YELLOW,
+            )
+        )
         return False
 
     Path("third_party").mkdir(parents=True, exist_ok=True)
+    Path("results").mkdir(parents=True, exist_ok=True)
+    build_log_path = Path("results/_build.log")
     repo_dir = Path("third_party/ik_llama.cpp")
-    if not repo_dir.exists():
-        print("  -> Clonando ik_llama.cpp...")
-        if subprocess.call(["git", "clone", "https://github.com/ikawrakow/ik_llama.cpp.git", str(repo_dir)]) != 0:
+
+    def draw_build_panel(stage: str, pct: int, detail: str) -> None:
+        if sys.stdout.isatty():
+            clear_screen_if_tty()
+            if stepper_block:
+                print(stepper_block)
+                print()
+        print(
+            render_panel(
+                "Passo 5 — Compilando ik_llama.cpp",
+                [
+                    f"{C_CYAN}Etapa  :{C_RESET} {stage}",
+                    f"{C_CYAN}Progres:{C_RESET} {render_progress_bar(pct)}",
+                    f"{C_DIM}{detail}{C_RESET}",
+                    f"{C_DIM}Log completo em: {build_log_path}{C_RESET}",
+                ],
+                border_color=C_CYAN,
+            ),
+            flush=True,
+        )
+
+    def show_build_error(stage: str, tail_lines: List[str]) -> None:
+        lines = [
+            f"{C_RED}✗ Falha durante: {stage}{C_RESET}",
+            f"{C_DIM}Ultimas linhas do log ({build_log_path}):{C_RESET}",
+            "",
+        ] + [f"  {l}" for l in tail_lines[-10:]]
+        print(render_panel("Erro no Build", lines, border_color=C_RED))
+
+    with open(build_log_path, "w", encoding="utf-8") as logf:
+        if not repo_dir.exists():
+            draw_build_panel("Clonando repositorio ik_llama.cpp", 2, "git clone github.com/ikawrakow/ik_llama.cpp")
+            p = subprocess.run(
+                ["git", "clone", "--depth", "1", "https://github.com/ikawrakow/ik_llama.cpp.git", str(repo_dir)],
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            if p.returncode != 0:
+                show_build_error("git clone", build_log_path.read_text(errors="replace").splitlines())
+                return False
+
+        patch = Path("patches/ik_llama_sm75_bf16.patch").resolve()
+        if patch.exists():
+            chk = subprocess.run(["git", "-C", str(repo_dir), "apply", "--check", str(patch)], stderr=subprocess.DEVNULL)
+            if chk.returncode == 0:
+                draw_build_panel("Aplicando patch Turing SM 7.5 (BF16)", 5, "patches/ik_llama_sm75_bf16.patch")
+                subprocess.run(["git", "-C", str(repo_dir), "apply", str(patch)], stdout=logf, stderr=subprocess.STDOUT)
+
+        cmake_cmd = [
+            "cmake",
+            "-B",
+            str(repo_dir / "build"),
+            "-S",
+            str(repo_dir),
+            "-DGGML_NATIVE=ON",
+            "-DGGML_BLAS=OFF",
+        ]
+        if cuda_arch == "cpu":
+            cmake_cmd.append("-DGGML_CUDA=OFF")
+        else:
+            cmake_cmd.extend(["-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}"])
+
+        draw_build_panel(f"Configurando CMake (CUDA_ARCH={cuda_arch})", 8, " ".join(cmake_cmd[:6]) + " ...")
+        p = subprocess.run(cmake_cmd, stdout=logf, stderr=subprocess.STDOUT, text=True)
+        if p.returncode != 0:
+            show_build_error("cmake configure", build_log_path.read_text(errors="replace").splitlines())
             return False
 
-    patch = Path("patches/ik_llama_sm75_bf16.patch").resolve()
-    if patch.exists():
-        chk = subprocess.run(["git", "-C", str(repo_dir), "apply", "--check", str(patch)], stderr=subprocess.DEVNULL)
-        if chk.returncode == 0:
-            print("  -> Aplicando patch de compatibilidade Turing SM 7.5 (BF16)...")
-            subprocess.call(["git", "-C", str(repo_dir), "apply", str(patch)])
-
-    cmake_cmd = [
-        "cmake",
-        "-B",
-        str(repo_dir / "build"),
-        "-S",
-        str(repo_dir),
-        "-DGGML_NATIVE=ON",
-        "-DGGML_BLAS=OFF",
-    ]
-    if cuda_arch == "cpu":
-        cmake_cmd.append("-DGGML_CUDA=OFF")
-    else:
-        cmake_cmd.extend(["-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}"])
-
-    print(f"  -> Configurando CMake (CUDA_ARCH={cuda_arch})...")
-    if subprocess.call(cmake_cmd) != 0:
-        return False
-
-    jobs = str(os.cpu_count() or 4)
-    print(f"  -> Compilando com -j{jobs}...")
-    rc = subprocess.call(
-        [
+        jobs = str(os.cpu_count() or 4)
+        build_cmd = [
             "cmake",
             "--build",
             str(repo_dir / "build"),
@@ -414,26 +499,64 @@ def run_build_step(cuda_arch: str) -> bool:
             "llama-cli",
             "llama-bench",
         ]
-    )
-    if rc != 0:
-        return False
+        draw_build_panel(f"Compilando binarios (-j{jobs})", 10, "Aguardando nvcc/g++...")
+        proc = subprocess.Popen(build_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        last_pct = 10
+        pct_re = re.compile(r"\[\s*(\d+)%\]\s*(.+)")
+        recent_lines: List[str] = []
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            logf.write(line)
+            clean = line.strip()
+            if clean:
+                recent_lines.append(clean)
+                recent_lines = recent_lines[-20:]
+            m = pct_re.search(clean)
+            if m:
+                raw_pct = int(m.group(1))
+                mapped = 10 + int(raw_pct * 0.85)
+                if mapped >= last_pct:
+                    last_pct = mapped
+                    draw_build_panel(f"Compilando binarios (-j{jobs})", last_pct, m.group(2))
+        rc = proc.wait()
+        if rc != 0:
+            show_build_error("cmake --build", recent_lines)
+            return False
 
-    if not Path(".venv/bin/hf").exists():
-        print("  -> Criando .venv isolado com huggingface_hub...")
-        subprocess.call([sys.executable, "-m", "venv", ".venv"])
-        subprocess.call([".venv/bin/pip", "install", "-q", "-U", "huggingface_hub"])
+        if not Path(".venv/bin/hf").exists():
+            draw_build_panel("Criando .venv isolado (huggingface_hub)", 96, "python3 -m venv .venv && pip install huggingface_hub")
+            subprocess.run([sys.executable, "-m", "venv", ".venv"], stdout=logf, stderr=subprocess.STDOUT)
+            subprocess.run([".venv/bin/pip", "install", "-q", "-U", "huggingface_hub"], stdout=logf, stderr=subprocess.STDOUT)
 
-    print(f"  {C_GREEN}[OK]{C_RESET} Build concluido!")
+    draw_build_panel("Build concluido!", 100, "llama-server, llama-cli e llama-bench prontos.")
     return True
 
 
-def run_download_step(quant: str) -> bool:
+def run_download_step(quant: str, stepper_block: str = "") -> bool:
     if not Path(".venv/bin/hf").exists():
-        print("  -> Preparando .venv com huggingface_hub...")
+        print(f"  {C_DIM}Preparando .venv isolado com huggingface_hub...{C_RESET}")
         subprocess.call([sys.executable, "-m", "venv", ".venv"])
         subprocess.call([".venv/bin/pip", "install", "-q", "-U", "huggingface_hub"])
 
-    print(f"  -> Baixando unsloth/Qwen4-35B-A3B-GGUF ({quant} + Engram) em models/...")
+    if sys.stdout.isatty():
+        clear_screen_if_tty()
+        if stepper_block:
+            print(stepper_block)
+            print()
+
+    print(
+        render_panel(
+            f"Passo 5 — Baixando {quant} + Engram (Hugging Face)",
+            [
+                f"{C_CYAN}Origem :{C_RESET} unsloth/Qwen4-35B-A3B-GGUF ({quant}/*)",
+                f"{C_CYAN}Destino:{C_RESET} models/{quant}/ (ignorado pelo Git)",
+                f"{C_DIM}A barra de progresso nativa do Hugging Face aparecera abaixo (pode retomar se interromper).{C_RESET}",
+            ],
+            border_color=C_CYAN,
+        ),
+        flush=True,
+    )
+    print()
     rc = subprocess.call(
         [
             ".venv/bin/hf",
@@ -445,7 +568,19 @@ def run_download_step(quant: str) -> bool:
             "models/",
         ]
     )
-    return rc == 0
+    if rc != 0:
+        print(
+            render_panel(
+                "Erro no Download",
+                [
+                    f"{C_RED}✗ O download foi interrompido (codigo {rc}).{C_RESET}",
+                    f"{C_DIM}Verifique conexao / espaco em disco e retome de onde parou com: make download{C_RESET}",
+                ],
+                border_color=C_RED,
+            )
+        )
+        return False
+    return True
 
 
 def main() -> int:
@@ -471,6 +606,7 @@ def main() -> int:
 
     try:
         # ── Passo 1: Hardware ──────────────────────────────────────────────
+        dep_badges, missing_apt = format_apt_missing(gpu.detected, tools)
         hw_lines = [
             f"{C_CYAN}GPU  :{C_RESET} {gpu.name} | {gpu.vram_free_gb:.2f}/{gpu.vram_gb:.2f} GB livres | SM {gpu.compute_cap}"
             if gpu.detected
@@ -478,11 +614,16 @@ def main() -> int:
             f"{C_CYAN}CPU  :{C_RESET} {cpu.model} ({cpu.physical_cores}C/{cpu.logical_threads}T)",
             f"{C_CYAN}RAM  :{C_RESET} {mem.ram_available_gb:.1f}/{mem.ram_total_gb:.1f} GB livres",
             f"{C_CYAN}Disco:{C_RESET} {storage.free_gb:.1f} GB livres ({storage.storage_class})",
-            f"{C_CYAN}Build:{C_RESET} {f'{C_GREEN}ik_llama.cpp pronto{C_RESET}' if is_engine_built() else f'{C_YELLOW}ainda nao compilado{C_RESET}'}",
+            f"{C_CYAN}Deps :{C_RESET} {'  '.join(dep_badges)}",
+            f"{C_CYAN}Build:{C_RESET} {f'{C_GREEN}✓ ik_llama.cpp pronto{C_RESET}' if is_engine_built() else f'{C_YELLOW}○ ainda nao compilado{C_RESET}'}",
         ]
+        if missing_apt and not is_engine_built():
+            hw_lines.append(
+                f"{C_YELLOW}Falta apt:{C_RESET} sudo apt install -y {' '.join(missing_apt)}"
+            )
         if has_existing:
             hw_lines.append(
-                f"{C_GREEN}Perfil atual:{C_RESET} {cur_quant} @ {cur_ctx} ctx | {cur_ram:.0f} GB RAM livres (aperte Enter para manter)"
+                f"{C_GREEN}Perfil atual:{C_RESET} {cur_quant} @ {cur_ctx} ctx | {cur_ram:.0f} GB RAM livres (Enter mantem)"
             )
 
         action_hw = tui_select(
@@ -638,12 +779,10 @@ def main() -> int:
         )
 
         if sync_choice in ("all", "build_only", "rebuild"):
-            print()
-            if not run_build_step(profile["recommended_cuda_arch"]):
+            if not run_build_step(profile["recommended_cuda_arch"], stepper_block=render_stepper(steps, 4)):
                 return 1
         if sync_choice in ("all", "download"):
-            print()
-            if not run_download_step(chosen_quant):
+            if not run_download_step(chosen_quant, stepper_block=render_stepper(steps, 4)):
                 return 1
 
         clear_screen_if_tty()
