@@ -1,140 +1,213 @@
 # qwen4-turing-lab
 
-> **Experimento aberto:** rodar um modelo de **~56B parâmetros totais (`Qwen4-35B-A3B` + `20.5B Engram`)** em hardware modesto (**GPU de 6 GB VRAM + RAM + NVMe**), medir tudo de forma reproduzível e testar na prática se uma **engine customizada em C/CUDA** realmente bate o `llama.cpp` — e **por quê**.
+**Run a 56B-parameter MoE model (`Qwen4-35B-A3B` + `20.5B Engram`) at ~31 tok/s with up to 128K context on a 6 GB GTX 1660 SUPER + 32 GB RAM + NVMe — with kernel-level OOM protection, Turing SM 7.5 patches, and a zero-dependency terminal TUI.**
+
+> **Suggested GitHub Description:** `Run Qwen4-35B-A3B (+ 20.5B Engram) at ~31 tok/s and 128K context on a 6 GB GTX 1660 Super (Turing SM 7.5) with NVMe Engram streaming, cgroup v2 OOM guardrails, and a pure-stdlib terminal TUI.`
 
 ---
 
-## Por que este projeto existe?
+## Why This Project Exists
 
-Recentemente viralizou a ideia de escrever uma **engine de inferência sob medida** (1 modelo × 1 chip) em vez de depender só de runtimes genéricos — como o experimento que rodou `Qwen4-35B-A3B` num celular de 12 GB usando a NPU Hexagon v81 e streaming da tabela Engram direto do flash UFS.
+Inspired by bare-metal edge experiments running `Qwen4-35B-A3B` on phones (e.g., streaming the 11.5 GB Engram table directly from flash storage), this repository is an **open, reproducible engineering lab** for modest desktop hardware:
 
-Em vez de ficar só no hype, este repositório transforma isso num **laboratório aberto, simples e reproduzível para qualquer dev**:
-
-1. **Diagnóstico automático (`make doctor`):** lê sua GPU, VRAM, CPU, RAM e NVMe/SSD e te diz *na hora* o que cabe, qual quantização usar, qual `tok/s` teórico esperar e onde está seu gargalo.
-2. **Fase 1 — Baseline otimizado (`ik_llama.cpp` / `llama.cpp`) com Guardrails (`make run`):** usa o `ik_llama.cpp` (fork focado em offload híbrido MoE) com um launcher seguro que inspeciona o binário e calcula automaticamente as flags para evitar CUDA OOM, impedir que o Engram de 11.5 GB tente subir para a VRAM e bloquear armadilhas conhecidas (como `-rtr` com CUDA híbrido).
-3. **Fase 2 — Engine custom C/CUDA (`engine/`):** constrói uma engine dedicada ao `Qwen4-35B-A3B` focada em GPUs de 6 GB (especialmente **Turing SM 7.5 / GTX 1660 Super**, sem Tensor Cores) e compara **lado a lado** contra a Fase 1.
-4. **Guia de replicação:** mostra como adaptar a metodologia para **o seu hardware** e **o modelo que você quiser**.
+1. **Zero guesswork (`make setup`):** An interactive step-by-step TUI wizard diagnoses your GPU (live free VRAM with display headroom), CPU ISA, RAM, and NVMe/SSD, lets you pick quantization, context length, and RAM headroom, compiles `ik_llama.cpp` with our **Turing SM 7.5 patch**, and downloads the right GGUF shards.
+2. **Real safety guardrails:** Prevents CUDA OOM (display freeze) and Linux OOM killer crashes (tmux/session death) using `-dple -dexp`, `-ot per_layer_token_embd=CPU`, `choom -n +900`, and **rootless cgroup v2 `MemoryMax` + `MemorySwapMax=0`**.
+3. **Honest measurements (`make bench` + `make quality`):** Always pairs throughput (`tok/s`) with deterministic quality checks (`eval/prompts.json`) — fast gibberish does not count.
+4. **Phase 2 (`engine/`):** Roadmap for a custom C/CUDA SM 7.5 engine (fused Gated DeltaNet + dynamic LRU expert caching in spare VRAM) benchmarked directly against Phase 1.
 
 ---
 
-## Como o Qwen4-35B-A3B consegue rodar em hardware enxuto?
+## Memory & Execution Architecture (How 56B Fits in 6 GB VRAM)
 
-Em linguagem simples para devs, ele combina **3 truques de arquitetura** que mudam a matemática de memória:
+`Qwen4-35B-A3B` splits cleanly across three memory tiers according to each component's access pattern:
 
-| Bloco | Tamanho | O que faz na prática | Onde fica melhor no seu PC |
-| :--- | :---: | :--- | :--- |
-| **Backbone MoE (256 experts)** | ~35B totais (**~3B ativos/token**) | A cada token, só ativa **8 experts + 1 shared**. Menos leitura de memória = muito mais rápido que um 35B denso. | Atenção + camadas quentes na **VRAM**; experts restantes na **RAM**. |
-| **Gated DeltaNet + QSA** | 3:1 a cada 4 camadas | 75% das camadas usam atenção linear/recorrente com **estado fixo** (sem KV cache explodindo em contextos longos). | **VRAM** (leve e rápido). |
-| **Tabela Engram (N-grams)** | ~20.5B (**~11.5 GB em IQ4_NL**) | É uma tabela de *lookup* de bigramas/trigramas — lê só ~16 linhas por token (poucos KB), não faz multiplicação gigante de matrizes. | **NVMe SSD** via `mmap` / `pread` (quase zero impacto de RAM/VRAM!). |
+```mermaid
+flowchart LR
+    subgraph NVMe["NVMe SSD (Cold / Sparse Lookup)"]
+        E["20.5B Engram Table<br/>(10.7 GiB IQ4_NL)<br/>~16 rows/token via -dple<br/>0 GiB pinned in RAM"]
+    end
 
-Quer ir mais fundo e entender **por que uma engine customizada pode ser mais rápida**? Leia [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+    subgraph RAM["System RAM — 32 GB DDR4 (cgroup v2 capped, Swap=0)"]
+        M["MoE Routed Experts<br/>(40/40 layers via --n-cpu-moe 40)<br/>~17.9 GiB discardable mmap + ~2.1 GiB anon<br/>Only Top-8 experts active/token (~3B)"]
+    end
 
----
+    subgraph GPU["GTX 1660 SUPER — 6 GB GDDR6 (336 GB/s, SM 7.5)"]
+        A["30× Gated DeltaNet (O(1) fixed state)<br/>10× QSA Sparse Attention + Shared Experts<br/>KV Cache (F16 @ 32K or Q8_0 @ 64K–128K)<br/>~3.5–4.6 GB used | 1.0–2.1 GB free for Display"]
+    end
 
-## Início rápido (2 comandos!)
-
-```bash
-# 1. Wizard interativo passo a passo: mede seu PC, escolhe quant + contexto (32k/64k/128k),
-#    compila o ik_llama.cpp pro seu chip (com patch SM 7.5) e baixa o modelo
-make setup
-
-# 2. Uso diário (já lembra quant, contexto e folga de RAM salvos!)
-make cli    # Chat TUI no terminal (troque contexto ao vivo com /config)
-make web    # Interface Web no navegador
-make full   # Web + Terminal TUI juntos
+    E -->|"sparse pread/mmap (~KB/tok)"| A
+    M <-->|"Top-8 active experts (AVX2/FMA)"| A
 ```
 
-> **Privacidade:** `make doctor` só lê informações locais para imprimir no seu terminal. Ele **não** envia dados para fora e **não** grava caminhos pessoais ou identificadores sensíveis no repositório.
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│  TIER 1 — GTX 1660 SUPER (6 GB VRAM @ 336 GB/s)                            │
+│  ├─ 30× Gated DeltaNet layers  -> fixed-size recurrent state (no KV bloat) │
+│  ├─ 10× QSA sparse attention   -> compact KV cache (809 MiB @ 32K F16;     │
+│  │                                947 MiB @ 64K Q8_0; 1827 MiB @ 128K Q8_0)│
+│  ├─ Routers, norms, shared exp -> always GPU-resident                      │
+│  └─ Display headroom           -> 1.0 to 2.1 GB kept FREE for monitor/UI   │
+├────────────────────────────────────────────────────────────────────────────┤
+│  TIER 2 — System RAM (32 GB DDR4, protected by cgroup v2 MemoryMax)        │
+│  ├─ 256 MoE routed experts     -> loaded lazily via mmap (-dexp)           │
+│  ├─ Top-8 active per token     -> ~1.6 GB read/token -> ~31 tok/s decode   │
+│  └─ OS Safety Guardrail        -> 6 GB guaranteed free, Swap=0, choom +900 │
+├────────────────────────────────────────────────────────────────────────────┤
+│  TIER 3 — NVMe SSD                                                         │
+│  └─ 20.5B Engram N-gram table  -> 10.7 GiB stays on disk (-dple), streamed │
+│                                   on demand (~16 rows/token = few KB)      │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+Deep dive into the math and why a custom engine can push this further: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Want to adapt this setup to your own GPU (4 GB–24 GB+), Apple Silicon, or CPU-only rig? See [docs/REPLICATE_GUIDE.md](docs/REPLICATE_GUIDE.md).
 
 ---
 
-## Comandos principais (`Makefile`)
+## Real Benchmarks (Phase 1 — `ik_llama.cpp` SM 7.5)
 
-| Comando | O que faz |
+Measured on a consumer desktop (**NVIDIA GTX 1660 SUPER 6 GB VRAM driving a desktop display + AMD Ryzen 5 5600X + 32 GB DDR4 + NVMe**), running **`unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS` + `Engram IQ4_NL`)**:
+
+| Configuration (`-dple -dexp -fa on`) | Context | KV Cache | Prefill | Decode | Peak VRAM | Free VRAM (Display) | Quality (`eval/prompts.json`) |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| **`--n-cpu-moe 40` (`llama-cli`)** | 4K | F16 | **121.27 tok/s** | **31.41 tok/s** | 2.93 GB | ~3.0 GB | — |
+| **`--n-cpu-moe 36` (`llama-cli`)** | 4K | F16 | 111.66 tok/s | 31.60 tok/s | 4.55 GB | ~1.3 GB | — |
+| **`--n-cpu-moe 40` (`llama-server`)** | **32K** | F16 | — | 23.97 tok/s *(e2e)* | 3.54 GB | **~2.07 GB** | **8/8 (100%)** |
+| **`--n-cpu-moe 40` (`llama-server`)** | **64K** | `Q8_0` | — | ~31 tok/s | 3.67 GB | **~1.94 GB** | — |
+| **`--n-cpu-moe 40` (`llama-server`)** | **128K** | `Q8_0` | **186.50 tok/s** *(4.2K prompt)* | **31.88 tok/s** *(short)* / **29.96 tok/s** *(4.2K)* | 4.56 GB | **~1.00 GB** *(with browser open)* | — |
+| **`--n-cpu-moe 40` (`llama-server`)** | 192K | `Q8_0` | — | — | 5.40 GB | 0.22 GB *(tight)* | — |
+
+### Real-World Engineering Lessons Baked Into This Repo
+
+1. **Turing SM 7.5 build fix ([patches/ik_llama_sm75_bf16.patch](patches/ik_llama_sm75_bf16.patch)):** Guards `__bfloat1622float2` (Ampere+ only) in `mm-f8-lt.cuh` and `ggml-cuda.cu` so `ik_llama.cpp` compiles cleanly on GTX 16xx / RTX 20xx GPUs with CUDA 12.
+2. **Kernel-enforced OOM protection:** Standard `llama-bench` lacks `-dple`, causing a 30 GB RAM spike on 32 GB machines. Our scripts use `-dple -dexp` + rootless `systemd-run --user --scope -p MemoryMax=... -p MemorySwapMax=0` + `choom -n +900`, guaranteeing free RAM for your desktop/tmux.
+3. **128K context in 6 GB VRAM without speed collapse:** 30/40 layers are fixed-state Gated DeltaNet; enabling `-ctk q8_0 -ctv q8_0` keeps 128K KV cache at **1.83 GB** while decode stays at **~30–32 tok/s**.
+4. **Automatic port conflict avoidance:** Detects if `8080` is occupied by another dev service (Docker, Node, Spring, etc.) and automatically falls back to the next free port (`8081`, `8082`, ...).
+
+---
+
+## TUI Preview
+
+### 1. Interactive Step-by-Step Setup Wizard (`make setup`)
+
+```text
+╭─ qwen4-turing-lab — Setup Wizard ──────────────────────────────────────────────────╮
+│ ✓ 1.Hardware ─ ✓ 2.Quant ─ ● 3.Contexto ─ ○ 4.RAM ─ ○ 5.Instalar                   │
+╰────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Passo 3 — Contexto padrao (usado em make cli / web / full) ───────────────────────╮
+│ 30/40 camadas sao Gated DeltaNet (estado fixo); >= 64k ativa KV Q8_0 automatico.   │
+│                                                                                    │
+│   ○ 32k  (F16)  | ~1.7GB livres | maxima folga pro monitor/jogos                   │
+│   ○ 64k  (Q8_0) | ~1.6GB livres | sweet spot diario (~2 GB livres) [Rec.]          │
+│ ▸ ● 128k (Q8_0) | ~0.7GB livres | contexto gigante (~1 GB livre) [Atual]           │
+│                                                                                    │
+│ ↑/↓ navegar   1-3 atalho   Enter confirmar   Esc cancelar                          │
+╰────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+### 2. Terminal Chat TUI with Live Telemetry & Tabbed `/config` (`make cli`)
+
+```text
+qwen4-turing-lab — Terminal Chat TUI
+Modelo: Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf  |  Endpoint: http://127.0.0.1:8080
+/config  /think on|off  /stats  /clear  /quit
+──────────────────────────────────────────────────────────────────────────────────────────
+Decode: 31.5 tok/s  |  Prefill: 186.5 tok/s  |  Ctx: 109/131,072 (0.1%)  |  Think: OFF
+VRAM: 4.56/6.0GB (1.06GB free)  |  RAM: 5.3/31.2GB (25.9GB free)  |  LLM: 2.1GB + 17.9GB mmap
+──────────────────────────────────────────────────────────────────────────────────────────
+
+> /config
+╭─ Configuracao (←/→ ou Tab entre abas) ─────────────────────────────────────╮
+│ [● Contexto]    Folga RAM     Thinking     Porta                           │
+│ ────────────────────────────────────────────────────────────────────────   │
+│ 30/40 camadas sao DeltaNet (estado fixo); >= 64k usa KV Q8_0 automatico.   │
+│                                                                            │
+│   ○ 32k  (F16)  | ~1.7GB livres | maxima folga pro monitor/jogos           │
+│   ○ 64k  (Q8_0) | ~1.6GB livres | sweet spot diario (~2 GB livres) [Rec.]  │
+│ ▸ ● 128k (Q8_0) | ~0.7GB livres | contexto gigante (~1 GB livre) [Atual]   │
+│                                                                            │
+│ ←/→/Tab trocar aba   ↑/↓ opcao   Enter salvar & aplicar   Esc cancelar     │
+╰────────────────────────────────────────────────────────────────────────────╯
+```
+
+---
+
+## Quick Start (2 Commands)
+
+**Prerequisites (Ubuntu/Debian):**
+```bash
+sudo apt update && sudo apt install -y cmake ninja-build nvidia-cuda-toolkit libcurl4-openssl-dev
+```
+
+**Install & Run:**
+```bash
+# 1. Interactive wizard: hardware check, quant & context picker, SM 7.5 build, and model download
+make setup
+
+# 2. Daily usage (remembers your saved quant, context, RAM headroom, and port)
+make cli    # Pure terminal chat TUI (auto-starts & stops local server cleanly)
+make web    # Starts safe server and opens built-in Web UI in your browser
+make full   # Opens Web UI + Terminal TUI together
+```
+
+---
+
+## Make Commands Reference
+
+| Command | Description |
 | :--- | :--- |
-| `make setup` *(ou `make install`)* | **Wizard TUI interativo passo a passo:** diagnóstico, escolha de quant/contexto/RAM, build do `ik_llama.cpp` (+ patch SM 7.5) e download. |
-| `make config` | Abre só o menu rápido para trocar quant, contexto padrão (`32k`/`64k`/`128k`) e folga de RAM. |
-| `make cli` *(ou `make chat`)* | Abre **Chat TUI no terminal** com telemetria ao vivo (`tok/s`, `Ctx`, `VRAM`, `RAM`, `LLM mmap`) + comando `/config` para trocar contexto sem sair. |
-| `make web` | Sobe o servidor seguro (cgroup v2 + `choom` + `-dple -dexp`) e abre a interface Web no navegador. |
-| `make full` | Sobe o servidor + abre a **interface Web no navegador** + abre o **Chat TUI no terminal** ao mesmo tempo. |
-| `make server` | Sobe apenas a API local OpenAI-compatible (`127.0.0.1:8080`) em foreground. |
-| `make doctor` / `make estimate` | Diagnóstico não-interativo da máquina + matriz de quantizações vs qualidade. |
-| `make dry` | Opcional: mostra as flags geradas e explica cada uma sem subir nada. |
-| `make download` | Baixa o quant salvo no perfil em `models/` (ou `QUANT=UD-IQ2_XXS`). |
-| `make bench` | Executa benchmark reproduzível protegido (`prefill`, `decode`, VRAM e RAM) e salva JSON sanitizado em `results/`. |
-| `make quality` | Roda a bateria de 8 prompts (`eval/prompts.json`) para checar código, raciocínio, JSON e factualidade (Engram). |
-| `make compare` | Gera tabela comparativa lado a lado entre resultados em `results/`. |
-| `make privacy-check` | Garante que nenhum path pessoal ou segredo está nos arquivos rastreados antes do `git push`. |
+| `make setup` *(alias `make install`)* | Interactive TUI wizard: checks hardware & `apt` deps, picks quant/context/RAM headroom, compiles `ik_llama.cpp` (+ SM 7.5 patch) with progress bar, and downloads GGUF shards. |
+| `make config` | Quick interactive config switcher (quant, context, RAM headroom) without rebuilding. |
+| `make cli` *(alias `make chat`)* | Pure-stdlib terminal chat TUI with live `tok/s`, context `%`, VRAM, RAM, `LLM mmap`, and live `/config` tabbed panel. |
+| `make web` | Starts the guardrail-protected server (auto-avoiding busy ports) and opens the Web UI. |
+| `make full` | Launches both the browser Web UI and the terminal TUI against the same local server. |
+| `make server` | Runs only the OpenAI-compatible local API (`127.0.0.1:8080`) in the foreground. |
+| `make doctor` / `make estimate` | Non-interactive hardware diagnostics and quantization feasibility table. |
+| `make dry` | Prints the exact safe command and explains every flag without launching anything. |
+| `make bench` | Runs the cgroup-protected reproducible benchmark (`prefill`, `decode`, VRAM, RAM). |
+| `make quality` | Runs the 8-prompt deterministic quality suite (`eval/prompts.json`). |
+| `make compare` | Prints a Markdown comparison table across benchmark JSON runs in `results/`. |
+| `make privacy-check` | Scans all tracked files for accidental local user paths or secrets before pushing. |
 
 ---
 
-## Resultados Reais da Fase 1 (`ik_llama.cpp` SM 7.5 + Guardrails)
-
-Medido em uma máquina consumer de entrada/intermediária (**GTX 1660 SUPER 6 GB VRAM com monitor ativo + Ryzen 5 5600X + 32 GB DDR4 + NVMe**), rodando **`Qwen4-35B-A3B-UD-IQ4_XS` (~56B totais com Engram `IQ4_NL` de 10.7 GiB em NVMe)**:
-
-| Config (`ik_llama.cpp` + `-dple -dexp`) | Contexto | Prefill | Decode | Pico VRAM | Pico RAM (proc) | Qualidade (`eval/prompts.json`) |
-| :--- | :---: | ---: | ---: | ---: | ---: | :---: |
-| **`--n-cpu-moe 40` (Recomendado)** | **4k** | **121.27 tok/s** | **31.41 tok/s** | **2.93 GB** *(~3.0 GB livres)* | **11.24 GiB** | — |
-| **`--n-cpu-moe 36`** | **4k** | 111.66 tok/s | 31.60 tok/s *(pico 33.1)* | 4.55 GB *(~1.3 GB livres)* | 10.37 GiB | — |
-| **`--n-cpu-moe 40` (`llama-server`)** | **32k** (`F16`) | — | **23.97 tok/s** *(ponta-a-ponta)* | **3.54 GB** *(~2.1 GB livres)* | **< 12 GiB** | **8/8 (100%)** |
-| **`--n-cpu-moe 40` (`llama-server`)** | **64k** (`Q8_0`) | — | **~31 tok/s** | **3.67 GB** *(~1.94 GB livres)* | **< 12 GiB** | — |
-| **`--n-cpu-moe 40` (`llama-server`)** | **128k** (`Q8_0`) | **186.50 tok/s** *(4.2k ctx)* | **31.88 tok/s** *(curto)* / **29.96 tok/s** *(4.2k ctx)* | **4.56 GB** *(~1.06 GB livres)* | **< 12 GiB** | — |
-
-### Lições reais já resolvidas automaticamente neste repo
-1. **Patch Turing SM 7.5 (`patches/ik_llama_sm75_bf16.patch`):** corrige erro de compilação do `ik_llama.cpp` com `__bfloat1622float2` em GPUs pré-Ampere (GTX 16xx / RTX 20xx).
-2. **Proteção anti-OOM real (`-dple -dexp` + cgroup v2 `MemoryMax` + `choom -n +900`):** o `llama-bench` padrão não suporta `-dple` e tenta puxar 30 GB de uma vez pra RAM; nossos scripts usam `-dple -dexp` (Engram no NVMe) + teto físico de RAM via `systemd-run --user --scope` mantendo **6 GiB livres** e **zero swap**.
-3. **32k de contexto em 6 GB VRAM:** graças às 30/40 camadas Gated DeltaNet de estado fixo, `32768` tokens ocuparam apenas **808.88 MiB** de KV cache (sobrando >2 GB de VRAM livres pro monitor).
-4. **Template Jinja (`--jinja`):** habilitado por padrão no `make run` para suportar corretamente o modo `<think>` / `--reasoning off` do Qwen4.
-
----
-
-## Status do Laboratório
-
-- [x] **Estrutura open-source & ferramentas de diagnóstico** (`make doctor`, `make estimate`, `make run-dry`, suite de qualidade e comparador)
-- [x] **Fase 1 — Baseline real no `ik_llama.cpp` (SM 7.5)** (**31.4 tok/s** decode em 4-bit, **32k ctx** em 3.54 GB VRAM, **8/8 qualidade**)
-- [ ] **Fase 2 — Engine custom C/CUDA (SM 7.5)** (Gated DeltaNet em shared memory + cache LRU dinâmico de experts nos ~2 GB livres de VRAM + Engram streaming direto do NVMe)
-- [ ] **Veredito técnico** (comparação honesta de `tok/s`, latência e qualidade entre Fase 1 e Fase 2)
-
----
-
-## Quer replicar para o SEU hardware ou outro modelo?
-
-Veja o passo a passo completo em [docs/REPLICATE_GUIDE.md](docs/REPLICATE_GUIDE.md), cobrindo:
-- GPUs de 4 GB, 6 GB, 8 GB, 12 GB, 16 GB e 24 GB+ VRAM
-- Máquinas só com CPU + RAM alta / Apple Silicon
-- Como adaptar a mesma metodologia para outros modelos MoE ou híbridos (Qwen, DeepSeek, Mixtral, etc.)
-- Limitações físicas reais (onde otimização de software **não** faz milagre).
-
----
-
-## Estrutura do repositório
+## Repository Structure
 
 ```text
 qwen4-turing-lab/
-├── Makefile                 # Atalhos simples para diagnóstico, benchmark e avaliação
-├── docs/
-│   ├── ARCHITECTURE.md      # Arquitetura Qwen4 + por que engine customizada ganha performance
-│   └── REPLICATE_GUIDE.md   # Guia para adaptar a qualquer hardware/modelo
-├── scripts/
-│   ├── setup_wizard.py      # Wizard TUI passo a passo (setup/install/config)
-│   ├── doctor.py            # Diagnóstico de hardware + estimativa de viabilidade e tok/s
-│   ├── run_safe.py          # Launcher seguro (ik_llama.cpp / llama.cpp) com guardrails de VRAM/RAM
-│   ├── chat_tui.py          # Chat TUI puro de terminal com telemetria ao vivo e /config
-│   ├── bench_baseline.py    # Benchmark reproduzível protegido (cgroup + -dple -dexp)
-│   ├── quality_eval.py      # Avaliação prática de qualidade (prompts curados)
-│   └── compare_runs.py      # Comparador de resultados (Baseline vs Custom)
+├── Makefile                        # Single-word entrypoints (setup, cli, web, full, bench, quality)
 ├── patches/
-│   └── ik_llama_sm75_bf16.patch  # Fix de compilação Turing SM 7.5 no ik_llama.cpp
+│   └── ik_llama_sm75_bf16.patch    # Turing SM 7.5 BF16 intrinsic compatibility patch
+├── scripts/
+│   ├── setup_wizard.py             # Horizontal stepper panel wizard + arrow-key/tabbed selectors
+│   ├── doctor.py                   # Live VRAM/RAM/CPU/NVMe diagnostics & tok/s estimator
+│   ├── run_safe.py                 # Safe launcher (cgroup v2, choom, -dple/-dexp, port auto-fallback)
+│   ├── chat_tui.py                 # Zero-dependency streaming terminal TUI + live telemetry + /config
+│   ├── bench_baseline.py           # Reproducible protected benchmark runner
+│   ├── quality_eval.py             # Deterministic 8-prompt quality evaluator
+│   └── compare_runs.py             # Markdown benchmark comparison generator
 ├── eval/
-│   └── prompts.json         # Suite leve de sanidade e qualidade
+│   └── prompts.json                # Curated reasoning, JSON, TypeScript, debug, and Engram tests
+├── docs/
+│   ├── ARCHITECTURE.md             # Qwen4 MoE + DeltaNet + Engram deep dive & custom-engine rationale
+│   └── REPLICATE_GUIDE.md          # Adapting to 4 GB–24 GB+ GPUs, Apple Silicon, or other models
 ├── engine/
-│   └── README.md            # Especificação e roadmap da Fase 2 (C/CUDA custom)
-├── models/                  # Pesos .gguf (ignorado pelo Git)
-└── results/                 # Saídas locais de benchmark (ignorado pelo Git)
+│   └── README.md                   # Phase 2 roadmap (custom C/CUDA SM 7.5 engine)
+├── models/                         # GGUF weights (git-ignored)
+└── results/                        # Local profiles & benchmark JSONs (git-ignored)
 ```
 
 ---
 
-## Licença
+## Roadmap
 
-MIT — use, adapte, faça fork e compartilhe seus benchmarks!
+- [x] **Phase 0:** Diagnostics, feasibility estimator, privacy checks, and zero-dependency terminal TUI
+- [x] **Phase 1:** Reproducible `ik_llama.cpp` baseline on GTX 1660 SUPER 6 GB (**31.4 tok/s** decode, **128K context**, **8/8 quality**, Turing SM 7.5 patch + kernel OOM guardrails)
+- [ ] **Phase 2:** Custom C/CUDA SM 7.5 engine (`engine/`) — fused Gated DeltaNet in shared memory + dynamic LRU expert cache in spare VRAM + direct NVMe Engram streaming
+- [ ] **Phase 3:** Side-by-side verdict comparing Phase 1 vs. Phase 2 on identical prompts and hardware
+
+---
+
+## License
+
+MIT — fork it, run `make doctor` + `make bench`, and share your hardware numbers!
