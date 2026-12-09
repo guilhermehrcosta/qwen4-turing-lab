@@ -21,6 +21,8 @@ import shutil
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
@@ -511,10 +513,66 @@ def print_estimate_table(estimates: List[dict]) -> None:
         print(f"     Potencial Fase 2: {e['custom_potential']}")
 
 
+def build_profile_summary(
+    gpu: GPUInfo, mem: MemoryInfo, storage: StorageInfo, tools: Dict[str, bool], estimates: List[dict]
+) -> dict:
+    """Gera perfil sanitizado salvo em results/.hardware_profile.json para guiar make setup/download."""
+    viable = [e for e in estimates if e["status"] in ("RECOMENDADO", "VIAVEL", "APERTADO")]
+    recommended_quant = viable[0]["quant"].split()[0] if viable else "UD-IQ2_XXS"
+    feasible = len(viable) > 0 and storage.storage_class != "HDD"
+
+    if gpu.detected and gpu.compute_cap not in ("N/A", "0.0"):
+        cuda_arch = gpu.compute_cap.replace(".", "").strip()
+    else:
+        cuda_arch = "cpu"
+
+    if gpu.detected and gpu.vram_gb >= 11.0:
+        rec_ctx = 65536
+    elif gpu.detected and gpu.vram_gb >= 5.5:
+        rec_ctx = 65536
+    else:
+        rec_ctx = 8192
+
+    blockers: List[str] = []
+    if not viable:
+        blockers.append(
+            f"Espaco em disco ({storage.free_gb:.1f} GB livres) ou RAM ({mem.ram_available_gb:.1f} GB) "
+            "insuficientes para os quants padrao."
+        )
+    if storage.storage_class == "HDD":
+        blockers.append("Armazenamento detectado como HDD mecanico (streaming do Engram ficara lento).")
+
+    return {
+        "schema_version": 1,
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "feasible": feasible,
+        "recommended_quant": recommended_quant,
+        "recommended_cuda_arch": cuda_arch,
+        "recommended_ctx": rec_ctx,
+        "gpu_name": gpu.name,
+        "vram_gb": gpu.vram_gb,
+        "ram_total_gb": mem.ram_total_gb,
+        "disk_free_gb": storage.free_gb,
+        "storage_class": storage.storage_class,
+        "has_cmake": tools.get("cmake", False),
+        "has_nvcc": tools.get("nvcc", False),
+        "blockers": blockers,
+    }
+
+
+def save_hardware_profile(profile: dict, path: Path = Path("results/.hardware_profile.json")) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(profile, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Diagnostico e estimativa de viabilidade para Qwen4-35B-A3B")
     parser.add_argument("--mode", choices=["doctor", "estimate"], default="doctor")
     parser.add_argument("--json", action="store_true", help="Emite JSON sanitizado (sem dados pessoais)")
+    parser.add_argument("--no-save", action="store_true", help="Nao salva results/.hardware_profile.json")
     args = parser.parse_args()
 
     gpu = detect_gpu()
@@ -523,6 +581,10 @@ def main() -> int:
     storage = detect_storage(".")
     tools = detect_toolchain()
     estimates = [estimate_quant(p, gpu, cpu, mem, storage) for p in QUANT_PROFILES]
+    profile_summary = build_profile_summary(gpu, mem, storage, tools, estimates)
+
+    if not args.no_save and args.mode == "doctor":
+        save_hardware_profile(profile_summary)
 
     if args.json:
         payload = {
@@ -532,6 +594,7 @@ def main() -> int:
             "storage": asdict(storage),
             "toolchain": tools,
             "estimates": estimates,
+            "profile": profile_summary,
         }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
@@ -544,6 +607,12 @@ def main() -> int:
         return 0
 
     print_doctor(gpu, cpu, mem, storage, tools, estimates)
+    if not args.no_save:
+        print(
+            f"\n[OK] Perfil de viabilidade salvo em results/.hardware_profile.json "
+            f"(quant sugerido: {profile_summary['recommended_quant']} | CUDA_ARCH={profile_summary['recommended_cuda_arch']})."
+        )
+        print("     Proximo passo: make setup  (ou make download se ja compilou).")
     return 0
 
 

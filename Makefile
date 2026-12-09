@@ -8,8 +8,10 @@ API_URL ?= http://127.0.0.1:$(PORT)/v1/chat/completions
 NGL ?= 99
 NCMOE ?= 40
 CUDA_ARCH ?= auto
+FORCE ?= 0
+PROFILE_FILE := results/.hardware_profile.json
 
-.PHONY: help setup install download download-help doctor doctor-json estimate dry server cli chat web full bench bench-baseline quality quality-check compare privacy-check clean
+.PHONY: help check-profile setup install download download-help doctor doctor-json estimate dry server cli chat web full bench bench-baseline quality quality-check compare privacy-check clean
 
 help:
 	@echo ""
@@ -52,9 +54,26 @@ estimate:
 dry:
 	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --dry-run
 
+check-profile:
+	@if [ "$(FORCE)" != "1" ]; then \
+		if [ ! -f "$(PROFILE_FILE)" ]; then \
+			echo ""; \
+			echo "[BLOQUEADO] Rode 'make doctor' antes de instalar ou baixar modelos!"; \
+			echo "Motivo: o doctor valida sua VRAM, RAM, NVMe e espaco em disco para evitar"; \
+			echo "compilar CUDA ou baixar 30 GB à toa numa maquina incompatível."; \
+			echo "  -> Execute: make doctor"; \
+			echo "  -> (Para pular manualmente: make setup FORCE=1)"; \
+			echo ""; \
+			exit 1; \
+		fi; \
+		$(PYTHON) -c "import json, sys; p = json.load(open('$(PROFILE_FILE)')); \
+			print('[INFO] Perfil verificado:', p.get('gpu_name'), '| Quant sugerido:', p.get('recommended_quant'), '| CUDA_ARCH:', p.get('recommended_cuda_arch')); \
+			(not p.get('feasible', True)) and (print('[AVISO] O diagnostico encontrou bloqueios:', '; '.join(p.get('blockers', []))), print('Use FORCE=1 se quiser continuar mesmo assim.'), sys.exit(1))"; \
+	fi
+
 install: setup
 
-setup:
+setup: check-profile
 	@echo "[1/3] Verificando pre-requisitos..."
 	@command -v cmake >/dev/null 2>&1 || { \
 		echo "[ERRO] cmake nao encontrado. No Ubuntu/Debian rode:"; \
@@ -99,10 +118,14 @@ setup:
 	fi
 	@echo "[OK] Setup concluido! Proximo passo: make download (QUANT=UD-IQ4_XS ou UD-IQ2_XXS)"
 
-download:
+download: check-profile
 	@test -x .venv/bin/hf || { echo "[ERRO] Rode 'make setup' primeiro para criar .venv com hf CLI."; exit 1; }
-	@echo "[INFO] Baixando unsloth/Qwen4-35B-A3B-GGUF ($(QUANT) + Engram) em models/..."
-	@.venv/bin/hf download unsloth/Qwen4-35B-A3B-GGUF --include '$(QUANT)/*' --local-dir models/
+	@Q="$(QUANT)"; \
+	if [ -f "$(PROFILE_FILE)" ] && [ "$(origin QUANT)" = "file" ]; then \
+		Q=$$($(PYTHON) -c "import json; print(json.load(open('$(PROFILE_FILE)')).get('recommended_quant', '$(QUANT)'))"); \
+	fi; \
+	echo "[INFO] Baixando unsloth/Qwen4-35B-A3B-GGUF ($$Q + Engram) em models/..."; \
+	.venv/bin/hf download unsloth/Qwen4-35B-A3B-GGUF --include "$$Q/*" --local-dir models/
 
 download-help:
 	@echo ""
