@@ -2,8 +2,6 @@
 
 **Run a 56B-parameter MoE model (`Qwen4-35B-A3B` + `20.5B Engram`) at ~31 tok/s with up to 128K context on a 6 GB GTX 1660 SUPER + 32 GB RAM + NVMe — with kernel-level OOM protection, Turing SM 7.5 patches, and a zero-dependency terminal TUI.**
 
-> **Suggested GitHub Description:** `Run Qwen4-35B-A3B (+ 20.5B Engram) at ~31 tok/s and 128K context on a 6 GB GTX 1660 Super (Turing SM 7.5) with NVMe Engram streaming, cgroup v2 OOM guardrails, and a pure-stdlib terminal TUI.`
-
 ---
 
 ## Why This Project Exists
