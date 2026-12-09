@@ -88,6 +88,21 @@ Using spare GDDR6 VRAM (`336 GB/s`) as a dynamic ClassLRU cache for hot MoE expe
 
 > **Auto-enabled in `make cli` / `make web` / `make full`:** [scripts/run_safe.py](scripts/run_safe.py) automatically calculates spare VRAM after your chosen context + display headroom and enables `--moe-cache-mib <auto> --moe-cache-policy classlru --moe-cache-cpu-share 0.92`.
 
+### The 6 GB VRAM Budget: Speed + Thinking vs. Long Context
+
+On a 6 GB GPU driving a desktop monitor (`~5.4 GB` usable free VRAM), the math is dead simple:
+
+```text
+~5.40 GB free VRAM
+ ├─ ~2.85 GB  Fixed model core (30× DeltaNet + 10× QSA + shared experts + compute)
+ ├─ ~1.00 GB  Display & browser headroom (never freeze your desktop)
+ └─ ~1.55 GB  YOUR FLEXIBLE BUDGET — spend it on speed OR context:
+      ├─ Turbo + Thinking (16K–32K):  puts ~0.7–1.5 GB into ClassLRU -> ~36–42 tok/s
+      │                               (fast enough to keep <think> mode ON comfortably!)
+      └─ Long Context (64K–128K Q8):  puts ~0.9–1.8 GB into KV cache -> ~30–35 tok/s
+                                      (paste huge files/logs, switch modes anytime via /config)
+```
+
 ### Why We Didn't Build a Custom C/CUDA Engine From Scratch (Phase 2 Verdict)
 
 Our bare-metal SM 7.5 roofline (`make roofline`, full report in [docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)) measured our DDR4 ceiling at **`24.4 GB/s`** (`21.9 ms/tok` for `510 MiB` of active experts). `ik_llama.cpp` already achieves **~96% of DDR4 bandwidth** without caching, and **~72% of the absolute silicon ceiling (`41.8 tok/s` vs `~55–60 tok/s`)** once ClassLRU + `cpu-share 0.92` is enabled — making a 15k-line standalone C/CUDA rewrite poor ROI on **x86 + NVIDIA**.
