@@ -402,17 +402,27 @@ def stop_managed_server(proc: Optional[subprocess.Popen], port: Optional[int] = 
     proc.terminate()
     try:
         proc.wait(timeout=5)
+    except KeyboardInterrupt:
+        # Segundo Ctrl+C forca encerramento imediato sem despejar traceback
+        proc.kill()
+        try:
+            proc.wait(timeout=2)
+        except BaseException:
+            pass
     except Exception:
         proc.kill()
         try:
             proc.wait(timeout=2)
-        except Exception:
+        except BaseException:
             pass
     # Garante que a porta realmente foi liberada antes de subir nova instancia
     if port:
         deadline = time.time() + 5.0
-        while time.time() < deadline and (not is_port_free(port)):
-            time.sleep(0.15)
+        try:
+            while time.time() < deadline and (not is_port_free(port)):
+                time.sleep(0.15)
+        except KeyboardInterrupt:
+            pass
 
 
 def interactive_config_menu(
