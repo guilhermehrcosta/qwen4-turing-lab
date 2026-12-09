@@ -1,0 +1,78 @@
+[
+  {
+    "id": "math-order",
+    "category": "raciocinio",
+    "prompt": "Um servidor processa 18 requisicoes por segundo. Se a latencia cai e o throughput aumenta em 25%, quantas requisicoes ele processa em 40 segundos? Responda com o calculo curto e o numero final exato.",
+    "max_tokens": 128,
+    "checks": {
+      "must_contain_all": ["900"]
+    }
+  },
+  {
+    "id": "strict-json",
+    "category": "formato-json",
+    "prompt": "Retorne APENAS um objeto JSON valido, sem texto fora do JSON, com as chaves exatas \"model\", \"active_params_b\" (numero) e \"uses_engram\" (booleano) descrevendo um modelo MoE chamado \"Qwen4-35B-A3B\" com 3 bilhoes de parametros ativos e Engram habilitado.",
+    "max_tokens": 128,
+    "checks": {
+      "must_be_valid_json": true,
+      "json_keys": ["model", "active_params_b", "uses_engram"],
+      "must_contain_all": ["Qwen4-35B-A3B", "true"]
+    }
+  },
+  {
+    "id": "code-ts-typed",
+    "category": "codigo",
+    "prompt": "Escreva uma funcao TypeScript chamada `clamp` que recebe `(value: number, min: number, max: number): number` e garante que o retorno fique no intervalo [min, max]. Inclua tipagem explicita de entrada e saida.",
+    "max_tokens": 160,
+    "checks": {
+      "must_contain_all": ["function clamp", "number", "Math.min", "Math.max"]
+    }
+  },
+  {
+    "id": "bug-hunt",
+    "category": "debug",
+    "prompt": "Qual e o bug no codigo Python abaixo? Responda de forma objetiva:\n```python\ndef add_item(item, bucket=[]):\n    bucket.append(item)\n    return bucket\n```",
+    "max_tokens": 160,
+    "checks": {
+      "must_contain_any": ["mutavel", "mutable", "compartilhada", "shared", "None"]
+    }
+  },
+  {
+    "id": "factual-engram-1",
+    "category": "factual-engram",
+    "prompt": "Qual instrucao PTX/CUDA introduzida na arquitetura Pascal (SM 6.1) executa produto escalar de 4 inteiros de 8 bits acumulados em 32 bits em uma unica instrucao? Responda o nome da instrucao.",
+    "max_tokens": 80,
+    "checks": {
+      "must_contain_all": ["dp4a"]
+    }
+  },
+  {
+    "id": "factual-engram-2",
+    "category": "factual-engram",
+    "prompt": "Qual e a capital da Australia? Responda em no maximo 10 palavras.",
+    "max_tokens": 40,
+    "checks": {
+      "must_contain_any": ["Canberra", "Camberra"],
+      "max_words": 12
+    }
+  },
+  {
+    "id": "needle-in-text",
+    "category": "contexto",
+    "prompt": "Leia o log abaixo e responda APENAS o codigo de erro da etapa 'engram-mmap':\n[01] init-gpu: OK (0x00)\n[02] alloc-kv: OK (0x00)\n[03] engram-mmap: WARN (E_NVME_4091)\n[04] router-warmup: OK (0x00)",
+    "max_tokens": 40,
+    "checks": {
+      "must_contain_all": ["E_NVME_4091"]
+    }
+  },
+  {
+    "id": "negative-constraint",
+    "category": "instrucao",
+    "prompt": "Explique o que e largura de banda de memoria em UMA frase curta, SEM usar a palavra \"velocidade\".",
+    "max_tokens": 80,
+    "checks": {
+      "must_not_contain": ["velocidade"],
+      "max_words": 40
+    }
+  }
+]

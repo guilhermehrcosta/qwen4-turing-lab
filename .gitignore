@@ -1,0 +1,40 @@
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.secret
+
+# Model weights & large binaries (NUNCA subir no Git)
+*.gguf
+*.ggml
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+models/*
+!models/.gitkeep
+
+# Local benchmark/eval outputs (sanitizar antes se quiser versionar algum)
+results/*
+!results/.gitkeep
+
+# Build artifacts (C/CUDA/llama.cpp)
+build/
+third_party/
+*.o
+*.so
+*.a
+*.out
+*.log
+
+# Python & editor caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+.vscode/
+.idea/

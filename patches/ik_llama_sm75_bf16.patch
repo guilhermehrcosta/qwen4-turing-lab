@@ -1,0 +1,35 @@
+diff --git a/ggml/src/ggml-cuda.cu b/ggml/src/ggml-cuda.cu
+index ff1f550e..7ed71176 100644
+--- a/ggml/src/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda.cu
+@@ -3168,7 +3168,11 @@ static __global__ void k_simple_gemm_T(int n, int nx, const src_t * x, const flo
+         auto y2 = (const float2 *)y;
+         float2 sum2 = {};
+         for (int j = threadIdx.x; j < n/2; j += blockDim.x) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+             float2 val = __bfloat1622float2(x2[j]);
++#else
++            float2 val = make_float2(__bfloat162float(x2[j].x), __bfloat162float(x2[j].y));
++#endif
+             sum2.x = fmaf(val.x, y2[j].x, sum2.x);
+             sum2.y = fmaf(val.y, y2[j].y, sum2.y);
+         }
+diff --git a/ggml/src/ggml-cuda/mm-f8-lt.cuh b/ggml/src/ggml-cuda/mm-f8-lt.cuh
+index f5813b16..f93d3375 100644
+--- a/ggml/src/ggml-cuda/mm-f8-lt.cuh
++++ b/ggml/src/ggml-cuda/mm-f8-lt.cuh
+@@ -89,9 +89,14 @@ static __global__ void f8_lt_scale_add(const char * weight, const float * scales
+         if constexpr (std::is_same_v<T, float>) {
+             p = *(const float4 *)(product + offset);
+         } else {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+             const uint2 h = *(const uint2 *)(product + offset);
+             const float2 a = __bfloat1622float2(*(const nv_bfloat162 *)&h.x), b = __bfloat1622float2(*(const nv_bfloat162 *)&h.y);
+             p = make_float4(a.x, a.y, b.x, b.y);
++#else
++            const nv_bfloat16 * bf = (const nv_bfloat16 *)(product + offset);
++            p = make_float4(f8_lt_value(bf[0]), f8_lt_value(bf[1]), f8_lt_value(bf[2]), f8_lt_value(bf[3]));
++#endif
+         }
+         const float4 o = *(const float4 *)(other + offset);
+         const float as = scales ? scales[col] : 1.0f;

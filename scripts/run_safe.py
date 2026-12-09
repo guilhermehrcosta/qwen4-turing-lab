@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""
+qwen4-turing-lab — Safe Launcher & Flag Guardrails (ik_llama.cpp / llama.cpp)
+
+Objetivo: evitar CUDA OOM, flags quebradas entre forks e armadilhas conhecidas
+(como carregar o Engram de 11.5 GB na VRAM ou combinar `-rtr` com CUDA hibrido).
+
+Uso tipico:
+  make run-dry                          # Simula, explica cada flag e mostra o comando
+  make run MODEL=models/<shard1>.gguf   # Sobe llama-server com guardrails ativos
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
+
+# Reaproveita deteccao de hardware sanitizada do doctor.py
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from doctor import CPUInfo, GPUInfo, MemoryInfo, StorageInfo, detect_cpu, detect_gpu, detect_memory, detect_storage  # noqa: E402
+
+
+QWEN4_TOTAL_LAYERS = 40
+
+
+def find_binary(mode: str, explicit_bin: Optional[str]) -> Tuple[Optional[str], str]:
+    """Localiza o binario e tenta identificar se e ik_llama.cpp ou llama.cpp."""
+    target = "llama-server" if mode == "server" else "llama-cli"
+
+    candidates: List[Tuple[Path, str]] = []
+    if explicit_bin:
+        candidates.append((Path(explicit_bin), "custom"))
+
+    candidates.extend(
+        [
+            (Path("third_party/ik_llama.cpp/build/bin") / target, "ik_llama.cpp"),
+            (Path("third_party/llama.cpp/build/bin") / target, "llama.cpp"),
+        ]
+    )
+
+    for path, hint in candidates:
+        if path.exists() and os.access(path, os.X_OK):
+            return str(path), hint
+
+    found = shutil.which(target)
+    if found:
+        return found, "path"
+
+    return None, "not-installed"
+
+
+def inspect_supported_flags(binary: Optional[str]) -> Tuple[Set[str], str]:
+    """Le `--help` do binario real para nunca emitir flags inexistentes."""
+    if not binary:
+        return set(), "unknown"
+
+    try:
+        proc = subprocess.run(
+            [binary, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        help_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    except Exception:
+        return set(), "unknown"
+
+    flags = set(re.findall(r"(?<!\w)(--?[a-zA-Z0-9][a-zA-Z0-9_-]*)", help_text))
+
+    # Heuristica de identificacao do fork
+    if "-rtr" in flags or "-dple" in flags or "--defer-ple" in flags or "-fmoe" in flags:
+        engine_kind = "ik_llama.cpp"
+    else:
+        engine_kind = "llama.cpp"
+
+    return flags, engine_kind
+
+
+DISPLAY_HEADROOM_GB = 0.85  # Margem extra para monitor/desktop/compositor nao engasgar
+DEFAULT_RAM_HEADROOM_GB = 6.0  # Folga obrigatoria de RAM pro SO/tmux/browser
+
+
+def supports_systemd_memory_cap() -> bool:
+    if not shutil.which("systemd-run"):
+        return False
+    try:
+        proc = subprocess.run(
+            ["systemd-run", "--user", "--scope", "-p", "MemoryMax=1G", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def compute_safe_budget(
+    gpu: GPUInfo, mem: MemoryInfo, safe_vram: bool
+) -> Dict[str, object]:
+    """Calcula distribuicao segura usando VRAM LIVRE real (preservando saida de video)."""
+    if not gpu.detected or gpu.vram_free_gb < 2.5:
+        return {
+            "ngl": 0,
+            "n_cpu_moe": QWEN4_TOTAL_LAYERS,
+            "ctx_size": 4096,
+            "usable_vram_gb": 0.0,
+            "profile": "CPU-only (sem GPU ou VRAM livre insuficiente para manter desktop fluido)",
+        }
+
+    headroom = DISPLAY_HEADROOM_GB + (0.45 if safe_vram else 0.0)
+    usable_vram = round(max(0.0, gpu.vram_free_gb - headroom), 2)
+
+    if usable_vram >= 21.0:
+        return {
+            "ngl": 99,
+            "n_cpu_moe": 0,
+            "ctx_size": 32768,
+            "usable_vram_gb": usable_vram,
+            "profile": "High-VRAM: backbone inteiro na GPU; Engram fora da VRAM",
+        }
+    if usable_vram >= 13.5:
+        return {
+            "ngl": 99,
+            "n_cpu_moe": 20 if safe_vram else 16,
+            "ctx_size": 16384,
+            "usable_vram_gb": usable_vram,
+            "profile": "Mid-High VRAM (~16 GB): metade+ dos experts na GPU + folga p/ video",
+        }
+    if usable_vram >= 9.5:
+        return {
+            "ngl": 99,
+            "n_cpu_moe": 30 if safe_vram else 26,
+            "ctx_size": 16384,
+            "usable_vram_gb": usable_vram,
+            "profile": "Mid VRAM (~12 GB): atencao + bloco de experts na GPU + folga p/ video",
+        }
+    if usable_vram >= 6.0:
+        return {
+            "ngl": 99,
+            "n_cpu_moe": 36 if safe_vram else 34,
+            "ctx_size": 8192,
+            "usable_vram_gb": usable_vram,
+            "profile": "Compact VRAM (~8 GB): atencao/DeltaNet + shared na GPU, experts na RAM",
+        }
+
+    # ~3.0 GB a 5.9 GB livres uteis (inclui GTX 1660 Super 6 GB com monitor ligado!)
+    # Com Gated DeltaNet (30/40 camadas de estado fixo), 32k de contexto usa apenas ~809 MiB de KV
+    # e deixa >2.0 GB de VRAM livres pro monitor (total ~3.6 GB usados de 6.0 GB)!
+    return {
+        "ngl": 99,
+        "n_cpu_moe": QWEN4_TOTAL_LAYERS,
+        "ctx_size": 8192 if (safe_vram or usable_vram < 3.6) else 32768,
+        "usable_vram_gb": usable_vram,
+        "profile": "6 GB VRAM c/ Monitor (Turing): atencao DeltaNet/QSA + shared na GPU (32k ctx); routed experts na RAM; Engram no NVMe",
+    }
+
+
+def check_guardrails(
+    gpu: GPUInfo,
+    mem: MemoryInfo,
+    storage: StorageInfo,
+    model_path: Path,
+    ctx_size: int,
+    extra_args: List[str],
+    allow_unsafe: bool,
+) -> Tuple[List[str], List[str]]:
+    """Retorna (warnings, blocking_errors)."""
+    warnings: List[str] = []
+    errors: List[str] = []
+
+    # 1. Bloqueia -rtr em modo hibrido CUDA com K-quant (armadilha conhecida do ik_llama.cpp)
+    if gpu.detected and "-rtr" in extra_args:
+        msg = (
+            "Flag '-rtr' detectada com GPU ativa: no ik_llama.cpp, '-rtr' em K-quants "
+            "pode desativar aceleracao CUDA nas camadas repacked e derrubar o prefill. "
+            "Remova '-rtr' ou passe --allow-unsafe se souber exatamente o que esta testando."
+        )
+        if allow_unsafe:
+            warnings.append(msg)
+        else:
+            errors.append(msg)
+
+    # 2. Alerta se disco for HDD mecanico
+    if storage.storage_class == "HDD":
+        warnings.append(
+            "Armazenamento detectado como HDD mecanico: o streaming do Engram (11.5 GB) "
+            "por token ficara muito lento. Prefira NVMe ou SSD SATA."
+        )
+
+    # 3. Contexto alto demais para GPU de 6 GB + aviso se desktop/apps ja ocupam muita VRAM
+    if gpu.detected and gpu.vram_used_gb >= 1.2 and gpu.vram_gb <= 8.0:
+        warnings.append(
+            f"Desktop/apps ja estao consumindo {gpu.vram_used_gb:.2f} GB de VRAM "
+            f"(restam {gpu.vram_free_gb:.2f} GB livres). Se notar engasgos no monitor, "
+            "feche abas/apps com aceleracao GPU ou use --safe-vram."
+        )
+
+    if gpu.detected and gpu.vram_free_gb <= 5.5 and ctx_size > 131072:
+        warnings.append(
+            f"Contexto ({ctx_size}) esta acima de 128k para {gpu.vram_free_gb:.1f} GB de VRAM livre; "
+            "pode deixar menos de 500 MiB livres pro monitor/browser. Prefira --ctx 65536 ou 131072."
+        )
+
+    # 4. Verifica tamanho do arquivo de modelo vs RAM disponivel (quando arquivo existe)
+    if model_path.exists():
+        size_gb = model_path.stat().st_size / (1024**3)
+        headroom = mem.ram_available_gb + max(0.0, gpu.vram_gb - 1.2)
+        if size_gb > headroom:
+            warnings.append(
+                f"O shard '{model_path.name}' tem {size_gb:.1f} GB, acima da memoria livre "
+                f"combinada estimada ({headroom:.1f} GB). Feche apps pesados (ex: navegador) "
+                "ou use um quant menor (UD-IQ3_XXS / UD-IQ2_XXS) para evitar swap/OOM."
+            )
+
+    return warnings, errors
+
+
+def build_command(
+    binary_display: str,
+    supported_flags: Set[str],
+    engine_kind: str,
+    model_path: Path,
+    mode: str,
+    host: str,
+    port: int,
+    gpu: GPUInfo,
+    cpu: CPUInfo,
+    ngl: int,
+    n_cpu_moe: int,
+    ctx_size: int,
+    threads: int,
+    extra_args: List[str],
+) -> Tuple[List[str], List[Tuple[str, str]]]:
+    """Monta comando seguro + lista explicativa (flag, motivo)."""
+    # Quando o binario ainda nao existe (dry-run), usa conjunto padrao do engine alvo
+    simulated = len(supported_flags) == 0
+
+    def has_flag(flag: str) -> bool:
+        if not simulated:
+            return flag in supported_flags
+        if engine_kind == "ik_llama.cpp":
+            return flag in {
+                "-m",
+                "-ngl",
+                "-t",
+                "-c",
+                "-ot",
+                "-ncmoe",
+                "--n-cpu-moe",
+                "-fa",
+                "--flash-attn",
+                "-ctk",
+                "-ctv",
+                "-dple",
+                "-dexp",
+                "--jinja",
+                "--reasoning",
+                "--reasoning-budget",
+                "--host",
+                "--port",
+            }
+        return flag in {
+            "-m",
+            "-ngl",
+            "-t",
+            "-c",
+            "-ot",
+            "-ncmoe",
+            "--n-cpu-moe",
+            "-fa",
+            "--flash-attn",
+            "--load-mode",
+            "--lazy-mode",
+            "--host",
+            "--port",
+        }
+
+    cmd: List[str] = [binary_display]
+    explanations: List[Tuple[str, str]] = []
+
+    cmd.extend(["-m", str(model_path)])
+    explanations.append(
+        ("-m <modelo.gguf>", "Shard principal do Qwen4-35B-A3B (o 2o shard Engram e carregado automaticamente na mesma pasta).")
+    )
+
+    if mode == "server":
+        cmd.extend(["--host", host, "--port", str(port)])
+        explanations.append(
+            (f"--host {host} --port {port}", "Expoe API OpenAI-compatible localmente (usada pelo `make quality-check`).")
+        )
+        if has_flag("--jinja"):
+            cmd.append("--jinja")
+            explanations.append(
+                ("--jinja", "Habilita o template Jinja oficial do Qwen4 (suporte a tool calling e controle de thinking).")
+            )
+
+    cmd.extend(["-ngl", str(ngl)])
+    explanations.append(
+        (f"-ngl {ngl}", "Mantem camadas de atencao (Gated DeltaNet + QSA), normas e shared experts na GPU.")
+    )
+
+    # Guardrail #1: Engram NUNCA vai para a VRAM em placas consumer (< 48 GB)
+    if not gpu.detected or gpu.vram_gb < 48.0:
+        if has_flag("-ot"):
+            cmd.extend(["-ot", "per_layer_token_embd=CPU"])
+            explanations.append(
+                ("-ot per_layer_token_embd=CPU", "GUARDRAIL: impede a tabela Engram (11.5 GB) de tentar entrar na VRAM e causar CUDA OOM.")
+            )
+        if has_flag("-dple"):
+            cmd.append("-dple")
+            explanations.append(
+                ("-dple", "GUARDRAIL RAM: mantem a tabela Engram (10.7 GiB) no NVMe em vez de carregar na RAM.")
+            )
+        elif has_flag("--load-mode"):
+            cmd.extend(["--load-mode", "mmap"])
+            explanations.append(
+                ("--load-mode mmap", "Mapeia o Engram direto do NVMe/SSD sem copiar 11.5 GB inteiros para a RAM.")
+            )
+        if has_flag("-dexp"):
+            cmd.append("-dexp")
+            explanations.append(
+                ("-dexp", "Carrega experts sob demanda via mmap no Linux (evita pico de RAM na inicializacao).")
+            )
+
+    # Guardrail #2: Offload dos experts MoE para a RAM conforme budget de VRAM
+    if n_cpu_moe > 0 and gpu.detected and ngl > 0:
+        if has_flag("--n-cpu-moe"):
+            cmd.extend(["--n-cpu-moe", str(n_cpu_moe)])
+            explanations.append(
+                (f"--n-cpu-moe {n_cpu_moe}", f"Mantem experts MoE de {n_cpu_moe}/{QWEN4_TOTAL_LAYERS} camadas na RAM para caber nos {gpu.vram_gb:.0f} GB de VRAM.")
+            )
+        elif has_flag("-ncmoe"):
+            cmd.extend(["-ncmoe", str(n_cpu_moe)])
+            explanations.append(
+                (f"-ncmoe {n_cpu_moe}", f"Mantem experts MoE de {n_cpu_moe}/{QWEN4_TOTAL_LAYERS} camadas na RAM para caber nos {gpu.vram_gb:.0f} GB de VRAM.")
+            )
+        elif has_flag("-ot"):
+            cmd.extend(["-ot", ".ffn_.*_exps.=CPU"])
+            explanations.append(
+                ("-ot .ffn_.*_exps.=CPU", "Fallback universal: mantem todos os routed experts na RAM/CPU e atencao na GPU.")
+            )
+
+    cmd.extend(["-c", str(ctx_size)])
+    explanations.append(
+        (f"-c {ctx_size}", "Janela de contexto calibrada para a VRAM disponivel (Gated DeltaNet mantem KV leve).")
+    )
+
+    cmd.extend(["-t", str(threads)])
+    explanations.append(
+        (f"-t {threads}", f"Usa os {threads} nucleos fisicos da CPU para calcular os experts offloaded sem thrashing de SMT.")
+    )
+
+    # Flash Attention + KV Cache Q8_0 automatico para contextos longos (>= 64k) em GPUs <= 8 GB
+    if gpu.detected and ngl > 0:
+        if has_flag("-fa"):
+            cmd.extend(["-fa", "on"])
+            explanations.append(
+                ("-fa on", "Ativa Flash Attention nas camadas QSA para economizar VRAM no contexto.")
+            )
+        already_kv = any(f in extra_args for f in ("-ctk", "--cache-type-k", "-ctv", "--cache-type-v"))
+        if (not already_kv) and ctx_size >= 65536 and gpu.vram_gb <= 8.5:
+            if has_flag("-ctk") and has_flag("-ctv"):
+                cmd.extend(["-ctk", "q8_0", "-ctv", "q8_0"])
+                explanations.append(
+                    ("-ctk q8_0 -ctv q8_0", "Quantiza o KV cache em 8-bit (~50% menos VRAM em 64k/128k, preservando folga pro monitor).")
+                )
+
+    if extra_args:
+        cmd.extend(extra_args)
+        explanations.append((" ".join(extra_args), "Flags extras informadas manualmente pelo usuario."))
+
+    return cmd, explanations
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Launcher seguro com guardrails de VRAM/Engram para ik_llama.cpp e llama.cpp"
+    )
+    parser.add_argument("--model", default="models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
+    parser.add_argument("--mode", choices=["server", "cli"], default="server")
+    parser.add_argument("--bin", dest="explicit_bin", default=None, help="Caminho explicito do binario")
+    parser.add_argument("--engine", choices=["auto", "ik_llama.cpp", "llama.cpp"], default="auto")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--ctx", type=int, default=0, help="Sobrescreve contexto calculado automaticamente")
+    parser.add_argument("--ncmoe", type=int, default=-1, help="Sobrescreve camadas MoE na CPU")
+    parser.add_argument("--threads", type=int, default=0, help="Sobrescreve threads CPU (padrao: nucleos fisicos)")
+    parser.add_argument("--safe-vram", action="store_true", help="Modo ultra-conservador de VRAM (evita OOM em uso paralelo)")
+    parser.add_argument("--ram-headroom", type=float, default=DEFAULT_RAM_HEADROOM_GB, help="Folga minima de RAM mantida livre pro SO (GiB, padrao: 6.0)")
+    parser.add_argument("--no-cgroup", action="store_true", help="Desativa teto rigido via systemd-run cgroup v2")
+    parser.add_argument("--extra-args", default="", help="Flags extras opcionais")
+    parser.add_argument("--allow-unsafe", action="store_true", help="Permite continuar mesmo com combinacoes bloqueadas")
+    parser.add_argument("--dry-run", action="store_true", help="Apenas exibe o plano, guardrails e comando sem executar")
+    args = parser.parse_args()
+
+    gpu = detect_gpu()
+    cpu = detect_cpu()
+    mem = detect_memory(cpu)
+    storage = detect_storage(".")
+
+    binary, bin_source = find_binary(args.mode, args.explicit_bin)
+    supported_flags, detected_engine = inspect_supported_flags(binary)
+
+    if args.engine != "auto":
+        engine_kind = args.engine
+    elif detected_engine != "unknown":
+        engine_kind = detected_engine
+    else:
+        engine_kind = "ik_llama.cpp"
+
+    budget = compute_safe_budget(gpu, mem, args.safe_vram)
+    ngl = int(budget["ngl"])
+    n_cpu_moe = args.ncmoe if args.ncmoe >= 0 else int(budget["n_cpu_moe"])
+    ctx_size = args.ctx if args.ctx > 0 else int(budget["ctx_size"])
+    threads = args.threads if args.threads > 0 else max(1, cpu.physical_cores)
+    extra_list = shlex.split(args.extra_args) if args.extra_args.strip() else []
+    model_path = Path(args.model)
+
+    warnings, errors = check_guardrails(
+        gpu, mem, storage, model_path, ctx_size, extra_list, args.allow_unsafe
+    )
+
+    binary_display = binary or (
+        f"third_party/{engine_kind}/build/bin/{'llama-server' if args.mode == 'server' else 'llama-cli'}"
+    )
+    cmd, explanations = build_command(
+        binary_display=binary_display,
+        supported_flags=supported_flags,
+        engine_kind=engine_kind,
+        model_path=model_path,
+        mode=args.mode,
+        host=args.host,
+        port=args.port,
+        gpu=gpu,
+        cpu=cpu,
+        ngl=ngl,
+        n_cpu_moe=n_cpu_moe,
+        ctx_size=ctx_size,
+        threads=threads,
+        extra_args=extra_list,
+    )
+
+    print("=" * 76)
+    print("  qwen4-turing-lab — Safe Launcher & Flag Guardrails")
+    print("=" * 76)
+    print(f"  Perfil HW  : {budget['profile']}")
+    print(f"  Engine     : {engine_kind} ({'binario detectado' if binary else 'simulacao / ainda nao compilado'})")
+    print(
+        f"  GPU / VRAM : {gpu.name} | {gpu.vram_free_gb:.2f}/{gpu.vram_gb:.2f} GB livres "
+        f"(orcamento util: ~{budget['usable_vram_gb']} GB | reserva p/ monitor: ~{DISPLAY_HEADROOM_GB:.2f} GB)"
+    )
+    print(f"  RAM / Disk : {mem.ram_available_gb:.1f} GB RAM livres | {storage.storage_class}")
+
+    if warnings:
+        print("\n[AVISOS DE SEGURANCA]")
+        for w in warnings:
+            print(f"  ! {w}")
+
+    if errors:
+        print("\n[BLOQUEADO PELO GUARDRAIL]")
+        for e in errors:
+            print(f"  X {e}")
+        return 2
+
+    # Protecao de sessao no Linux:
+    # 1) choom -n +900: se OOM atuar, mata apenas o LLM
+    # 2) systemd-run cgroup v2 MemoryHigh/MemoryMax: teto fisico de RAM deixando --ram-headroom livre!
+    exec_cmd = cmd
+    if shutil.which("choom"):
+        exec_cmd = ["choom", "-n", "+900", "--"] + exec_cmd
+        explanations.insert(
+            0,
+            ("choom -n +900 --", "GUARDRAIL SO: protege seu tmux/terminal/desktop caso o OOM killer precise atuar (mata so o LLM)."),
+        )
+
+    ram_cap_gib = int(max(4.0, mem.ram_available_gb - args.ram_headroom))
+    ram_high_gib = max(4, ram_cap_gib - 2)
+    if (not args.no_cgroup) and supports_systemd_memory_cap():
+        exec_cmd = [
+            "systemd-run",
+            "--user",
+            "--scope",
+            "-p",
+            f"MemoryHigh={ram_high_gib}G",
+            "-p",
+            f"MemoryMax={ram_cap_gib}G",
+            "-p",
+            "MemorySwapMax=0",
+            "--",
+        ] + exec_cmd
+        explanations.insert(
+            0,
+            (
+                f"cgroup MemoryMax={ram_cap_gib}G (Swap=0)",
+                f"GUARDRAIL KERNEL: teto rigido de RAM garantindo ~{args.ram_headroom:.0f} GiB livres pro sistema (zero swap).",
+            ),
+        )
+
+    print("\n[POR QUE CADA FLAG ESTA AQUI]")
+    for flag_str, reason in explanations:
+        print(f"  {flag_str:<32} -> {reason}")
+
+    print("\n[COMANDO GERADO]")
+    print("  " + " ".join(shlex.quote(tok) for tok in exec_cmd))
+
+    if args.dry_run:
+        if not binary:
+            print("\n[INFO] Binario ainda nao compilado. Rode: make setup")
+        return 0
+
+    if not binary:
+        print("\n[ERRO] Binario nao encontrado. Compile primeiro com: make setup")
+        return 1
+
+    if not model_path.exists():
+        print(f"\n[ERRO] Modelo nao encontrado: {model_path}")
+        print("Baixe com: make download (ou veja opcoes em: make download-help)")
+        return 1
+
+    print("\n[INFO] Iniciando execucao segura (Ctrl+C para encerrar)...", flush=True)
+    # Usa os.execvp para substituir o processo Python diretamente pelo comando,
+    # garantindo propagacao limpa de Ctrl+C / SIGTERM sem deixar filhos orfaos.
+    os.execvp(exec_cmd[0], exec_cmd)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
