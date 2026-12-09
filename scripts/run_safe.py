@@ -107,6 +107,34 @@ def inspect_supported_flags(binary: Optional[str]) -> Tuple[Set[str], str]:
 
 DISPLAY_HEADROOM_GB = 0.85  # Margem extra para monitor/desktop/compositor nao engasgar
 DEFAULT_RAM_HEADROOM_GB = 6.0  # Folga obrigatoria de RAM pro SO/tmux/browser
+MOE_CACHE_CPU_SHARE = "0.92"  # Roofline: evita entupir PCIe 3.0 (12 GB/s) mantendo 92% dos misses na DDR4
+
+
+def estimate_kv_cache_gb(ctx_size: int, vram_gb: float) -> float:
+    """Estima footprint do KV cache do Qwen4 (30x DeltaNet fixo + 10x QSA; >=64k em Q8_0 p/ <=8GB)."""
+    uses_q8 = (ctx_size >= 65536 and vram_gb <= 8.5)
+    if uses_q8:
+        # Medido real: 64k Q8_0 = 0.92 GiB, 128k Q8_0 = 1.78 GiB, 192k Q8_0 = 2.64 GiB
+        return round(0.08 + (ctx_size / 65536.0) * 0.88, 2)
+    # Medido real: 32k F16 = 0.79 GiB, 64k F16 = 1.51 GiB
+    return round(0.08 + (ctx_size / 32768.0) * 0.72, 2)
+
+
+def compute_auto_moe_cache_mib(
+    gpu: GPUInfo, ctx_size: int, n_cpu_moe: int, safe_vram: bool
+) -> int:
+    """Calcula orcamento seguro para ClassLRU MoE Cache usando a VRAM livre que sobra apos contexto + monitor."""
+    if not gpu.detected or n_cpu_moe <= 0:
+        return 0
+    base_model_gb = 2.85  # Atencao DeltaNet/QSA + shared experts + compute buffer (~2.85 GiB medidos)
+    kv_gb = estimate_kv_cache_gb(ctx_size, gpu.vram_gb)
+    monitor_margin_gb = (DISPLAY_HEADROOM_GB + 0.45) if safe_vram else (DISPLAY_HEADROOM_GB + 0.15)
+    spare_gb = gpu.vram_free_gb - (base_model_gb + kv_gb + monitor_margin_gb)
+    if spare_gb < 0.40:
+        return 0
+    # Arredonda para baixo em multiplos de 128 MiB (limite seguro p/ nao encostar no monitor)
+    mib = int((spare_gb * 1024) // 128) * 128
+    return max(0, min(mib, 16384))
 
 
 def supports_systemd_memory_cap() -> bool:
@@ -259,6 +287,7 @@ def build_command(
     n_cpu_moe: int,
     ctx_size: int,
     threads: int,
+    moe_cache_mib: int,
     extra_args: List[str],
 ) -> Tuple[List[str], List[Tuple[str, str]]]:
     """Monta comando seguro + lista explicativa (flag, motivo)."""
@@ -283,6 +312,9 @@ def build_command(
                 "-ctv",
                 "-dple",
                 "-dexp",
+                "--moe-cache-mib",
+                "--moe-cache-policy",
+                "--moe-cache-cpu-share",
                 "--jinja",
                 "--reasoning",
                 "--reasoning-budget",
@@ -395,6 +427,21 @@ def build_command(
                     ("-ctk q8_0 -ctv q8_0", "Quantiza o KV cache em 8-bit (~50% menos VRAM em 64k/128k, preservando folga pro monitor).")
                 )
 
+    # Descoberta Roofline: ClassLRU MoE VRAM Cache + cpu-share 0.92 (+70% a +80% no decode sem entupir PCIe 3.0!)
+    already_cache = any(f == "--moe-cache-mib" for f in extra_args)
+    if (not already_cache) and moe_cache_mib > 0 and has_flag("--moe-cache-mib"):
+        cmd.extend(["--moe-cache-mib", str(moe_cache_mib)])
+        if has_flag("--moe-cache-policy"):
+            cmd.extend(["--moe-cache-policy", "classlru"])
+        if has_flag("--moe-cache-cpu-share"):
+            cmd.extend(["--moe-cache-cpu-share", MOE_CACHE_CPU_SHARE])
+        explanations.append(
+            (
+                f"--moe-cache-mib {moe_cache_mib} (classlru, cs={MOE_CACHE_CPU_SHARE})",
+                "TURBO ROOFLINE: mantem experts mais quentes na GDDR6 (336 GB/s) sem saturar PCIe 3.0.",
+            )
+        )
+
     if extra_args:
         cmd.extend(extra_args)
         explanations.append((" ".join(extra_args), "Flags extras informadas manualmente pelo usuario."))
@@ -417,6 +464,7 @@ def main() -> int:
     parser.add_argument("--ncmoe", type=int, default=-1, help="Sobrescreve camadas MoE na CPU")
     parser.add_argument("--threads", type=int, default=0, help="Sobrescreve threads CPU (padrao: nucleos fisicos)")
     parser.add_argument("--safe-vram", action="store_true", help="Modo ultra-conservador de VRAM (evita OOM em uso paralelo)")
+    parser.add_argument("--moe-cache-mib", type=int, default=-1, help="-1 = automatico (usa VRAM sobrando apos ctx+monitor); 0 = desativado")
     parser.add_argument("--ram-headroom", type=float, default=-1.0, help="Folga minima de RAM livre (GiB; padrao: perfil ou 6.0)")
     parser.add_argument("--no-cgroup", action="store_true", help="Desativa teto rigido via systemd-run cgroup v2")
     parser.add_argument("--extra-args", default="", help="Flags extras opcionais")
@@ -496,6 +544,14 @@ def main() -> int:
             f"Porta {requested_port} ja esta em uso por outro servico — alternando automaticamente para porta livre {effective_port}."
         )
 
+    saved_cache_mode = str(saved_profile.get("moe_cache_mode", "auto") or "auto")
+    if args.moe_cache_mib >= 0:
+        moe_cache_mib = args.moe_cache_mib
+    elif saved_cache_mode == "off":
+        moe_cache_mib = 0
+    else:
+        moe_cache_mib = compute_auto_moe_cache_mib(gpu, ctx_size, n_cpu_moe, args.safe_vram)
+
     binary_display = binary or (
         f"third_party/{engine_kind}/build/bin/{'llama-server' if args.mode == 'server' else 'llama-cli'}"
     )
@@ -513,6 +569,7 @@ def main() -> int:
         n_cpu_moe=n_cpu_moe,
         ctx_size=ctx_size,
         threads=threads,
+        moe_cache_mib=moe_cache_mib,
         extra_args=extra_list,
     )
 

@@ -422,6 +422,7 @@ def interactive_config_menu(
     gpu = detect_gpu()
     prof = load_saved_profile()
     cur_ram = float(prof.get("ram_headroom_gb", 6.0) or 6.0)
+    cur_cache = str(prof.get("moe_cache_mode", "auto") or "auto")
 
     # Quando o proprio llama-server ja esta ocupando VRAM, considera a VRAM que
     # ficara livre apos reiniciar o servidor (evita cair em falso modo CPU-only!).
@@ -459,13 +460,26 @@ def interactive_config_menu(
             port_idx = idx
         port_opts.append((val, f"{desc}{tag}"))
 
+    cache_opts = [
+        ("auto", f"AUTO — ClassLRU (cs=0.92) usando VRAM livre apos ctx+monitor{f' [{C_YELLOW}Atual{C_RESET}]' if cur_cache == 'auto' else ''} [{C_GREEN}Rec.{C_RESET}]"),
+        ("off", f"OFF  — desativa cache MoE na VRAM (maxima folga pro monitor){f' [{C_YELLOW}Atual{C_RESET}]' if cur_cache == 'off' else ''}"),
+    ]
+    cache_idx = 1 if cur_cache == "off" else 0
+
     tabs = [
         {
             "id": "ctx",
             "label": "Contexto",
             "options": ctx_opts,
             "selected": ctx_idx,
-            "hint": "30/40 camadas sao DeltaNet (estado fixo); >= 64k usa KV Q8_0 automatico.",
+            "hint": "Contextos menores liberam mais VRAM para o ClassLRU Cache (+70-80% tok/s!).",
+        },
+        {
+            "id": "cache",
+            "label": "MoE Cache",
+            "options": cache_opts,
+            "selected": cache_idx,
+            "hint": "Descoberta Roofline: ClassLRU + cpu-share 0.92 mantem experts quentes na GDDR6.",
         },
         {
             "id": "ram",
@@ -496,6 +510,7 @@ def interactive_config_menu(
         return None
 
     new_ctx = int(result["ctx"])
+    new_cache = result["cache"]
     new_ram = float(result["ram"])
     new_think = result["think"] == "on"
     new_port = int(result["port"])
@@ -503,17 +518,20 @@ def interactive_config_menu(
     save_profile_fields(
         {
             "recommended_ctx": new_ctx,
+            "moe_cache_mode": new_cache,
             "ram_headroom_gb": new_ram,
             "preferred_port": new_port,
             "configured_by_user": True,
         }
     )
     print(
-        f"{C_GREEN}[OK] Salvo:{C_RESET} ctx={new_ctx:,} | RAM livre={new_ram:.0f}GB | "
-        f"Think={'ON' if new_think else 'OFF'} | Porta={new_port}"
+        f"{C_GREEN}[OK] Salvo:{C_RESET} ctx={new_ctx:,} | MoE Cache={new_cache.upper()} | "
+        f"RAM livre={new_ram:.0f}GB | Think={'ON' if new_think else 'OFF'} | Porta={new_port}"
     )
     return {
         "ctx": new_ctx,
+        "cache": new_cache,
+        "prev_cache": cur_cache,
         "ram": new_ram,
         "think": new_think,
         "port": new_port,
@@ -627,6 +645,7 @@ def main() -> int:
                     think_on = cfg["think"]
                     needs_restart = (
                         cfg["ctx"] != ctx_total
+                        or cfg["cache"] != cfg["prev_cache"]
                         or abs(cfg["ram"] - cfg["prev_ram"]) > 0.05
                         or cfg["port"] != active_port
                     )

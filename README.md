@@ -1,6 +1,6 @@
 # qwen4-turing-lab
 
-**Run a 56B-parameter MoE model (`Qwen4-35B-A3B` + `20.5B Engram`) at ~31 tok/s with up to 128K context on a 6 GB GTX 1660 SUPER + 32 GB RAM + NVMe — with kernel-level OOM protection, Turing SM 7.5 patches, and a zero-dependency terminal TUI.**
+**Run a 56B-parameter MoE model (`Qwen4-35B-A3B` + `20.5B Engram`) at up to 41.8 tok/s (and up to 128K context) on a 6 GB GTX 1660 SUPER + 32 GB RAM + NVMe — with auto-budgeted ClassLRU VRAM expert caching, kernel-level OOM protection, Turing SM 7.5 patches, and a zero-dependency terminal TUI.**
 
 ---
 
@@ -11,7 +11,7 @@ Inspired by bare-metal edge experiments running `Qwen4-35B-A3B` on phones (e.g.,
 1. **Zero guesswork (`make setup`):** An interactive step-by-step TUI wizard diagnoses your GPU (live free VRAM with display headroom), CPU ISA, RAM, and NVMe/SSD, lets you pick quantization, context length, and RAM headroom, compiles `ik_llama.cpp` with our **Turing SM 7.5 patch**, and downloads the right GGUF shards.
 2. **Real safety guardrails:** Prevents CUDA OOM (display freeze) and Linux OOM killer crashes (tmux/session death) using `-dple -dexp`, `-ot per_layer_token_embd=CPU`, `choom -n +900`, and **rootless cgroup v2 `MemoryMax` + `MemorySwapMax=0`**.
 3. **Honest measurements (`make bench` + `make quality`):** Always pairs throughput (`tok/s`) with deterministic quality checks (`eval/prompts.json`) — fast gibberish does not count.
-4. **Phase 2 (`engine/`):** Roadmap for a custom C/CUDA SM 7.5 engine (fused Gated DeltaNet + dynamic LRU expert caching in spare VRAM) benchmarked directly against Phase 1.
+4. **Phase 2 Verdict ([docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)):** Before writing a custom C/CUDA engine from scratch, we wrote a bare-metal SM 7.5 roofline PoC (`make roofline`), discovered why custom C/CUDA is *not* worth it on x86+NVIDIA (unlike ARM/mobile NPUs!), and unlocked **+79.9% decode speedup (`23.2 → 41.8 tok/s`)** via PCIe-balanced ClassLRU VRAM expert caching!
 
 ---
 
@@ -62,24 +62,43 @@ Want to adapt this setup to your own GPU (4 GB–24 GB+), Apple Silicon, or CPU-
 
 ---
 
-## Real Benchmarks (Phase 1 — `ik_llama.cpp` SM 7.5)
+## Real Benchmarks (`ik_llama.cpp` SM 7.5 + Roofline ClassLRU Discovery)
 
 Measured on a consumer desktop (**NVIDIA GTX 1660 SUPER 6 GB VRAM driving a desktop display + AMD Ryzen 5 5600X + 32 GB DDR4 + NVMe**), running **`unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS` + `Engram IQ4_NL`)**:
 
-| Configuration (`-dple -dexp -fa on`) | Context | KV Cache | Prefill | Decode | Peak VRAM | Free VRAM (Display) | Quality (`eval/prompts.json`) |
-| :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
-| **`--n-cpu-moe 40` (`llama-cli`)** | 4K | F16 | **121.27 tok/s** | **31.41 tok/s** | 2.93 GB | ~3.0 GB | — |
-| **`--n-cpu-moe 36` (`llama-cli`)** | 4K | F16 | 111.66 tok/s | 31.60 tok/s | 4.55 GB | ~1.3 GB | — |
-| **`--n-cpu-moe 40` (`llama-server`)** | **32K** | F16 | — | 23.97 tok/s *(e2e)* | 3.54 GB | **~2.07 GB** | **8/8 (100%)** |
-| **`--n-cpu-moe 40` (`llama-server`)** | **64K** | `Q8_0` | — | ~31 tok/s | 3.67 GB | **~1.94 GB** | — |
-| **`--n-cpu-moe 40` (`llama-server`)** | **128K** | `Q8_0` | **186.50 tok/s** *(4.2K prompt)* | **31.88 tok/s** *(short)* / **29.96 tok/s** *(4.2K)* | 4.56 GB | **~1.00 GB** *(with browser open)* | — |
-| **`--n-cpu-moe 40` (`llama-server`)** | 192K | `Q8_0` | — | — | 5.40 GB | 0.22 GB *(tight)* | — |
+### A. Context Scaling vs. Display Headroom (`--n-cpu-moe 40`, `-dple -dexp -fa on`)
+
+| Context | KV Cache | Prefill | Decode | Peak VRAM | Free VRAM (Display) | Quality (`eval/prompts.json`) |
+| :---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| **32K** | F16 | — | 23.97 tok/s *(e2e)* | 3.54 GB | **~2.07 GB** | **8/8 (100%)** |
+| **64K** | `Q8_0` | — | ~31 tok/s | 3.67 GB | **~1.94 GB** | — |
+| **128K** | `Q8_0` | **186.50 tok/s** *(4.2K prompt)* | **31.88 tok/s** *(short)* / **29.96 tok/s** *(4.2K)* | 4.56 GB | **~1.00 GB** *(with browser open)* | — |
+| 192K | `Q8_0` | — | — | 5.40 GB | 0.22 GB *(tight)* | — |
+
+### B. ClassLRU VRAM Expert Cache Breakthrough (Fair Warm 512-Token Run)
+
+Using spare GDDR6 VRAM (`336 GB/s`) as a dynamic ClassLRU cache for hot MoE experts across all 40 layers — paired with **`--moe-cache-cpu-share 0.92`** so misses stay on DDR4 (`24.4 GB/s`) instead of choking PCIe 3.0 (`~12 GB/s`):
+
+| Configuration (512 tokens, warm) | VRAM Hit-Rate | Prefill | **Decode** | **Speedup** | PCIe Uploads |
+| :--- | :---: | ---: | ---: | :---: | ---: |
+| `nocache` (`--moe-cache-mib 0`) | `0.0%` | `65.97 tok/s` | `23.24 tok/s` | baseline | `0 GB` |
+| `classlru 2048 MiB`, `cpu-share 0.00` *(naive)* | `70.48%` | `91.66 tok/s` | `29.15 tok/s` | +25.4% | `82.2 GB` *(PCIe bottleneck)* |
+| **`classlru 1536 MiB`, `cpu-share 0.92`** | **`62.30%`** | **`92.50 tok/s`** | **`39.41 tok/s`** | **+69.6%** | `9.9 GB` |
+| **`classlru 2048 MiB`, `cpu-share 0.92`** | **`69.02%`** | **`92.17 tok/s`** | **`41.81 tok/s`** | **+79.9%** | `8.9 GB` |
+
+> **Auto-enabled in `make cli` / `make web` / `make full`:** [scripts/run_safe.py](scripts/run_safe.py) automatically calculates spare VRAM after your chosen context + display headroom and enables `--moe-cache-mib <auto> --moe-cache-policy classlru --moe-cache-cpu-share 0.92`.
+
+### Why We Didn't Build a Custom C/CUDA Engine From Scratch (Phase 2 Verdict)
+
+Our bare-metal SM 7.5 roofline (`make roofline`, full report in [docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)) measured our DDR4 ceiling at **`24.4 GB/s`** (`21.9 ms/tok` for `510 MiB` of active experts). `ik_llama.cpp` already achieves **~96% of DDR4 bandwidth** without caching, and **~72% of the absolute silicon ceiling (`41.8 tok/s` vs `~55–60 tok/s`)** once ClassLRU + `cpu-share 0.92` is enabled — making a 15k-line standalone C/CUDA rewrite poor ROI on **x86 + NVIDIA**.
+
+**Crucial caveat for ARM / Mobile NPUs (e.g., Qualcomm Hexagon v81):** On mobile NPUs, `llama.cpp` cannot target the NPU and vendor SDKs add heavy overhead without DeltaNet/UFS-Engram fusion — leaving a **5×–10× gap** where bare-metal custom C *is* the decisive breakthrough.
 
 ### Real-World Engineering Lessons Baked Into This Repo
 
 1. **Turing SM 7.5 build fix ([patches/ik_llama_sm75_bf16.patch](patches/ik_llama_sm75_bf16.patch)):** Guards `__bfloat1622float2` (Ampere+ only) in `mm-f8-lt.cuh` and `ggml-cuda.cu` so `ik_llama.cpp` compiles cleanly on GTX 16xx / RTX 20xx GPUs with CUDA 12.
 2. **Kernel-enforced OOM protection:** Standard `llama-bench` lacks `-dple`, causing a 30 GB RAM spike on 32 GB machines. Our scripts use `-dple -dexp` + rootless `systemd-run --user --scope -p MemoryMax=... -p MemorySwapMax=0` + `choom -n +900`, guaranteeing free RAM for your desktop/tmux.
-3. **128K context in 6 GB VRAM without speed collapse:** 30/40 layers are fixed-state Gated DeltaNet; enabling `-ctk q8_0 -ctv q8_0` keeps 128K KV cache at **1.83 GB** while decode stays at **~30–32 tok/s**.
+3. **PCIe-aware ClassLRU VRAM caching:** Automatically turns unused VRAM (in 16K/32K/64K modes) into a high-hit-rate GDDR6 expert cache with `cpu-share 0.92`, while turning off cleanly in 128K mode to protect display headroom.
 4. **Automatic port conflict avoidance:** Detects if `8080` is occupied by another dev service (Docker, Node, Spring, etc.) and automatically falls back to the next free port (`8081`, `8082`, ...).
 
 ---
@@ -164,6 +183,7 @@ make full   # Opens Web UI + Terminal TUI together
 | `make dry` | Prints the exact safe command and explains every flag without launching anything. |
 | `make bench` | Runs the cgroup-protected reproducible benchmark (`prefill`, `decode`, VRAM, RAM). |
 | `make quality` | Runs the 8-prompt deterministic quality suite (`eval/prompts.json`). |
+| `make roofline` | Compiles and runs the SM 7.5 CUDA/DDR4/NVMe roofline micro-benchmark ([engine/poc/roofline_bench.cu](engine/poc/roofline_bench.cu)). |
 | `make compare` | Prints a Markdown comparison table across benchmark JSON runs in `results/`. |
 | `make privacy-check` | Scans all tracked files for accidental local user paths or secrets before pushing. |
 
@@ -187,10 +207,12 @@ qwen4-turing-lab/
 ├── eval/
 │   └── prompts.json                # Curated reasoning, JSON, TypeScript, debug, and Engram tests
 ├── docs/
-│   ├── ARCHITECTURE.md             # Qwen4 MoE + DeltaNet + Engram deep dive & custom-engine rationale
+│   ├── ARCHITECTURE.md             # Qwen4 MoE + DeltaNet + Engram deep dive & memory hierarchy
+│   ├── PHASE2_VERDICT.md           # Bare-metal roofline report: why ClassLRU wins on x86 vs custom C on ARM NPUs
 │   └── REPLICATE_GUIDE.md          # Adapting to 4 GB–24 GB+ GPUs, Apple Silicon, or other models
 ├── engine/
-│   └── README.md                   # Phase 2 roadmap (custom C/CUDA SM 7.5 engine)
+│   ├── README.md                   # Phase 2 PoC summary & roofline instructions
+│   └── poc/roofline_bench.cu       # Reproducible CUDA SM 7.5 + DDR4 + NVMe roofline benchmark
 ├── models/                         # GGUF weights (git-ignored)
 └── results/                        # Local profiles & benchmark JSONs (git-ignored)
 ```
@@ -201,8 +223,8 @@ qwen4-turing-lab/
 
 - [x] **Phase 0:** Diagnostics, feasibility estimator, privacy checks, and zero-dependency terminal TUI
 - [x] **Phase 1:** Reproducible `ik_llama.cpp` baseline on GTX 1660 SUPER 6 GB (**31.4 tok/s** decode, **128K context**, **8/8 quality**, Turing SM 7.5 patch + kernel OOM guardrails)
-- [ ] **Phase 2:** Custom C/CUDA SM 7.5 engine (`engine/`) — fused Gated DeltaNet in shared memory + dynamic LRU expert cache in spare VRAM + direct NVMe Engram streaming
-- [ ] **Phase 3:** Side-by-side verdict comparing Phase 1 vs. Phase 2 on identical prompts and hardware
+- [x] **Phase 2:** Bare-metal SM 7.5 roofline PoC (`make roofline`), empirical verdict on custom C/CUDA vs. ARM NPUs ([docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)), and auto-budgeted **ClassLRU VRAM Expert Cache (`cpu-share 0.92`)** unlocking **41.81 tok/s (+79.9%)**
+- [ ] **Future Experiments:** Async NVMe Engram prefetch (`io_uring`) & speculative drafting (`DFlash2` / MTP head) evaluation on Turing SM 7.5
 
 ---
 

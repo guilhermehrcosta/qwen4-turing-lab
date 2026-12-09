@@ -401,18 +401,16 @@ def build_ctx_options(
 
     base_gb = 2.85
     candidates = [
-        ("32768", "32k  (F16) ", 0.80, "maxima folga pro monitor/jogos"),
-        ("65536", "64k  (Q8_0)", 0.95, "sweet spot diario (~2 GB livres)"),
-        ("131072", "128k (Q8_0)", 1.80, "contexto gigante (~1 GB livre)"),
+        ("16384", "16k  (F16) ", 0.44, "+1.2GB ClassLRU cache (~39-41 tok/s!)"),
+        ("32768", "32k  (F16) ", 0.80, "+0.7GB ClassLRU cache (~35-38 tok/s)"),
+        ("65536", "64k  (Q8_0)", 0.95, "+0.6GB ClassLRU cache | sweet spot"),
+        ("131072", "128k (Q8_0)", 1.80, "contexto gigante (~1 GB monitor)"),
     ]
     if vram_free_gb >= 6.5:
         candidates.append(("196608", "192k (Q8_0)", 2.65, "ultra-longo (GPU 8 GB+)"))
 
     opts: List[Tuple[str, str]] = []
-    auto_rec_idx = 0
-    for idx, (_, _, kv_gb, _) in enumerate(candidates):
-        if (vram_free_gb - (base_gb + kv_gb)) >= 0.95:
-            auto_rec_idx = idx
+    auto_rec_idx = 2 if vram_free_gb >= 4.7 else 0
 
     default_idx = auto_rec_idx
     for idx, (val, tag, kv_gb, note) in enumerate(candidates):

@@ -10,7 +10,7 @@ NCMOE ?= 40
 FORCE ?= 0
 PROFILE_FILE := results/.hardware_profile.json
 
-.PHONY: help setup install config download doctor doctor-json estimate dry server cli chat web full bench bench-baseline quality quality-check compare privacy-check clean
+.PHONY: help setup install config download doctor doctor-json estimate dry server cli chat web full bench bench-baseline quality quality-check roofline compare privacy-check clean
 
 help:
 	@echo ""
@@ -35,6 +35,7 @@ help:
 	@echo "  make download          Baixa o quant configurado (ou QUANT=UD-IQ2_XXS)"
 	@echo "  make bench             Benchmark protegido (cgroup + -dple -dexp + choom)"
 	@echo "  make quality           Suite de 8 prompts de qualidade contra o servidor local"
+	@echo "  make roofline          Compila e roda o micro-benchmark CUDA/DDR4/NVMe (Fase 2 PoC)"
 	@echo "  make compare           Compara JSONs de benchmark em results/ lado a lado"
 	@echo "  make privacy-check     Garante zero paths pessoais ou segredos antes do git push"
 	@echo "  make clean             Remove caches temporarios Python"
@@ -125,10 +126,18 @@ quality-check:
 compare:
 	@$(PYTHON) scripts/compare_runs.py
 
+roofline:
+	@command -v nvcc >/dev/null 2>&1 || { echo "[ERRO] nvcc (CUDA Toolkit) necessario para make roofline."; exit 1; }
+	@ARCH=$$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d ' .'); \
+	echo "[INFO] Compilando engine/poc/roofline_bench.cu para sm_$$ARCH..."; \
+	nvcc -arch=sm_$$ARCH -O3 -Xcompiler "-O3 -march=native -fopenmp" \
+		engine/poc/roofline_bench.cu -o engine/poc/roofline_bench && \
+	./engine/poc/roofline_bench
+
 privacy-check:
 	@echo "[INFO] Verificando possiveis paths pessoais ou chaves em arquivos rastreados..."
 	@! grep -rnE '(/home/[a-zA-Z0-9._-]+|/Users/[a-zA-Z0-9._-]+|hf_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY)' \
-		README.md Makefile .env.example docs/ scripts/ eval/ engine/ patches/
+		README.md Makefile .env.example docs/ scripts/ eval/ engine/ patches/ --exclude=roofline_bench
 	@echo "[OK] Nenhum path pessoal ou segredo encontrado!"
 
 clean:

@@ -24,6 +24,8 @@ results/*
 # Build artifacts (C/CUDA/llama.cpp)
 build/
 third_party/
+engine/poc/roofline_bench
+engine/poc/*.txt
 *.o
 *.so
 *.a
