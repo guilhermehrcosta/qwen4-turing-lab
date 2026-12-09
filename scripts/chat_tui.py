@@ -397,23 +397,31 @@ def stop_managed_server(proc: Optional[subprocess.Popen]) -> None:
 
 
 def interactive_config_menu(current_ctx: int) -> Tuple[Optional[int], Optional[float]]:
-    """Permite trocar contexto padrao e folga de RAM direto da TUI."""
+    """Permite trocar contexto padrao e folga de RAM direto da TUI com seletor ↑/↓."""
     gpu = detect_gpu()
-    print(f"\n{C_BOLD}{C_CYAN}[Configuracao rapida]{C_RESET}")
-    ctx_opts, rec_idx = build_ctx_options(gpu.vram_free_gb, gpu.detected)
-    # Marca a opcao atual como padrao no menu, se estiver na lista
-    for i, (k, _) in enumerate(ctx_opts):
-        if int(k) == current_ctx:
-            rec_idx = i
-            break
-    new_ctx = int(ask_choice("Novo contexto padrao", ctx_opts, default_idx=rec_idx))
+    prof = load_saved_profile()
+    cur_ram = float(prof.get("ram_headroom_gb", 6.0) or 6.0)
+    try:
+        ctx_opts, rec_idx = build_ctx_options(gpu.vram_free_gb, gpu.detected, current_ctx=current_ctx)
+        new_ctx = int(ask_choice("Config — Contexto padrao", ctx_opts, default_idx=rec_idx))
 
-    ram_opts = [
-        ("6.0", "6 GB livres (padrao seguro)"),
-        ("4.0", "4 GB livres (mais cache mmap)"),
-        ("8.0", "8 GB livres (multitarefa pesada)"),
-    ]
-    new_ram = float(ask_choice("Folga minima de RAM", ram_opts, default_idx=0))
+        ram_raw = [
+            ("6.0", "6 GB livres — equilibrio seguro"),
+            ("4.0", "4 GB livres — mais cache mmap"),
+            ("8.0", "8 GB livres — multitarefa pesada"),
+        ]
+        ram_opts = []
+        ram_idx = 0
+        for idx, (val, desc) in enumerate(ram_raw):
+            tag = f" [{C_YELLOW}Atual{C_RESET}]" if abs(float(val) - cur_ram) < 0.1 else ""
+            if tag:
+                ram_idx = idx
+            ram_opts.append((val, f"{desc}{tag}"))
+        new_ram = float(ask_choice("Config — Folga minima de RAM", ram_opts, default_idx=ram_idx))
+    except KeyboardInterrupt:
+        print(f"{C_DIM}[Cancelado]{C_RESET}")
+        return None, None
+
     save_profile_fields(
         {
             "recommended_ctx": new_ctx,
@@ -421,7 +429,7 @@ def interactive_config_menu(current_ctx: int) -> Tuple[Optional[int], Optional[f
             "configured_by_user": True,
         }
     )
-    print(f"{C_GREEN}[OK] Salvo: contexto={new_ctx}, folga RAM={new_ram:.0f} GB.{C_RESET}")
+    print(f"{C_GREEN}[OK] Salvo: contexto={new_ctx:,}, folga RAM={new_ram:.0f} GB.{C_RESET}")
     return new_ctx, new_ram
 
 
