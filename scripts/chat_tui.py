@@ -39,7 +39,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from doctor import detect_gpu  # noqa: E402
 from run_safe import find_free_port, is_port_free  # noqa: E402
-from setup_wizard import PROFILE_PATH, ask_choice, build_ctx_options  # noqa: E402
+from setup_wizard import PROFILE_PATH, ask_choice, build_ctx_options, tui_tabbed_menu  # noqa: E402
 
 
 # Cores ANSI basicas (funcionam bem em qualquer terminal / tmux)
@@ -396,7 +396,7 @@ def start_managed_server(model: str, port: int, ctx: int) -> subprocess.Popen:
     return subprocess.Popen(srv_cmd, stdout=log_file, stderr=subprocess.STDOUT)
 
 
-def stop_managed_server(proc: Optional[subprocess.Popen]) -> None:
+def stop_managed_server(proc: Optional[subprocess.Popen], port: Optional[int] = None) -> None:
     if proc is None:
         return
     proc.terminate()
@@ -404,43 +404,121 @@ def stop_managed_server(proc: Optional[subprocess.Popen]) -> None:
         proc.wait(timeout=5)
     except Exception:
         proc.kill()
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+    # Garante que a porta realmente foi liberada antes de subir nova instancia
+    if port:
+        deadline = time.time() + 5.0
+        while time.time() < deadline and (not is_port_free(port)):
+            time.sleep(0.15)
 
 
-def interactive_config_menu(current_ctx: int) -> Tuple[Optional[int], Optional[float]]:
-    """Permite trocar contexto padrao e folga de RAM direto da TUI com seletor ↑/↓."""
+def interactive_config_menu(
+    current_ctx: int, current_think: bool, current_port: int, server_running: bool = True
+) -> Optional[Dict[str, Any]]:
+    """Painel unico com tabs horizontais (←/→/Tab) para alterar contexto, RAM, thinking e porta."""
     gpu = detect_gpu()
     prof = load_saved_profile()
     cur_ram = float(prof.get("ram_headroom_gb", 6.0) or 6.0)
-    try:
-        ctx_opts, rec_idx = build_ctx_options(gpu.vram_free_gb, gpu.detected, current_ctx=current_ctx)
-        new_ctx = int(ask_choice("Config — Contexto padrao", ctx_opts, default_idx=rec_idx))
 
-        ram_raw = [
-            ("6.0", "6 GB livres — equilibrio seguro"),
-            ("4.0", "4 GB livres — mais cache mmap"),
-            ("8.0", "8 GB livres — multitarefa pesada"),
-        ]
-        ram_opts = []
-        ram_idx = 0
-        for idx, (val, desc) in enumerate(ram_raw):
-            tag = f" [{C_YELLOW}Atual{C_RESET}]" if abs(float(val) - cur_ram) < 0.1 else ""
-            if tag:
-                ram_idx = idx
-            ram_opts.append((val, f"{desc}{tag}"))
-        new_ram = float(ask_choice("Config — Folga minima de RAM", ram_opts, default_idx=ram_idx))
-    except KeyboardInterrupt:
+    # Quando o proprio llama-server ja esta ocupando VRAM, considera a VRAM que
+    # ficara livre apos reiniciar o servidor (evita cair em falso modo CPU-only!).
+    effective_vram_free = gpu.vram_free_gb
+    if gpu.detected and server_running:
+        effective_vram_free = max(gpu.vram_free_gb, round(gpu.vram_gb - 0.65, 2))
+
+    ctx_opts, ctx_idx = build_ctx_options(effective_vram_free, gpu.detected, current_ctx=current_ctx)
+
+    ram_raw = [
+        ("6.0", "6 GB livres — equilibrio seguro"),
+        ("4.0", "4 GB livres — mais cache mmap"),
+        ("8.0", "8 GB livres — multitarefa pesada"),
+    ]
+    ram_opts = []
+    ram_idx = 0
+    for idx, (val, desc) in enumerate(ram_raw):
+        tag = f" [{C_YELLOW}Atual{C_RESET}]" if abs(float(val) - cur_ram) < 0.1 else ""
+        if tag:
+            ram_idx = idx
+        ram_opts.append((val, f"{desc}{tag}"))
+
+    think_opts = [
+        ("off", f"OFF — resposta direta e rapida{f' [{C_YELLOW}Atual{C_RESET}]' if not current_think else ''}"),
+        ("on", f"ON  — mostra raciocinio <think>{f' [{C_YELLOW}Atual{C_RESET}]' if current_think else ''}"),
+    ]
+    think_idx = 1 if current_think else 0
+
+    port_raw = [("8080", "8080 (padrao)"), ("8088", "8088 (alternativa dev)"), ("11435", "11435 (estilo Ollama)")]
+    port_opts = []
+    port_idx = 0
+    for idx, (val, desc) in enumerate(port_raw):
+        tag = f" [{C_YELLOW}Atual{C_RESET}]" if int(val) == current_port else ""
+        if tag:
+            port_idx = idx
+        port_opts.append((val, f"{desc}{tag}"))
+
+    tabs = [
+        {
+            "id": "ctx",
+            "label": "Contexto",
+            "options": ctx_opts,
+            "selected": ctx_idx,
+            "hint": "30/40 camadas sao DeltaNet (estado fixo); >= 64k usa KV Q8_0 automatico.",
+        },
+        {
+            "id": "ram",
+            "label": "Folga RAM",
+            "options": ram_opts,
+            "selected": ram_idx,
+            "hint": "Teto fisico via cgroup v2 (Swap=0) mantendo essa folga livre pro SO.",
+        },
+        {
+            "id": "think",
+            "label": "Thinking",
+            "options": think_opts,
+            "selected": think_idx,
+            "hint": "Aplica imediatamente no proximo turno sem reiniciar o servidor.",
+        },
+        {
+            "id": "port",
+            "label": "Porta",
+            "options": port_opts,
+            "selected": port_idx,
+            "hint": "Se a porta estiver ocupada por outro servico, pula para a proxima livre.",
+        },
+    ]
+
+    result = tui_tabbed_menu("Configuracao (←/→ ou Tab entre abas)", tabs)
+    if result is None:
         print(f"{C_DIM}[Cancelado]{C_RESET}")
-        return None, None
+        return None
+
+    new_ctx = int(result["ctx"])
+    new_ram = float(result["ram"])
+    new_think = result["think"] == "on"
+    new_port = int(result["port"])
 
     save_profile_fields(
         {
             "recommended_ctx": new_ctx,
             "ram_headroom_gb": new_ram,
+            "preferred_port": new_port,
             "configured_by_user": True,
         }
     )
-    print(f"{C_GREEN}[OK] Salvo: contexto={new_ctx:,}, folga RAM={new_ram:.0f} GB.{C_RESET}")
-    return new_ctx, new_ram
+    print(
+        f"{C_GREEN}[OK] Salvo:{C_RESET} ctx={new_ctx:,} | RAM livre={new_ram:.0f}GB | "
+        f"Think={'ON' if new_think else 'OFF'} | Porta={new_port}"
+    )
+    return {
+        "ctx": new_ctx,
+        "ram": new_ram,
+        "think": new_think,
+        "port": new_port,
+        "prev_ram": cur_ram,
+    }
 
 
 def main() -> int:
@@ -544,22 +622,38 @@ def main() -> int:
                 print(f"{C_YELLOW}[INFO] Modo thinking (<think>): {'ON' if think_on else 'OFF'}.{C_RESET}")
                 continue
             if low in ("/config", "/ctx"):
-                new_ctx, _ = interactive_config_menu(ctx_total)
-                if new_ctx and new_ctx != ctx_total:
-                    if spawned_proc is not None:
-                        print(f"{C_DIM}[INFO] Reiniciando servidor com contexto={new_ctx}...{C_RESET}")
-                        stop_managed_server(spawned_proc)
-                        time.sleep(1.0)
-                        spawned_proc = start_managed_server(args.model, active_port, new_ctx)
-                        if wait_for_health(opener, base_url, timeout_s=45.0):
-                            model_name, ctx_total = fetch_server_info(opener, base_url)
-                            messages.clear()
-                            ctx_used = 0
-                            print(f"{C_GREEN}[OK] Servidor recarregado em ctx={ctx_total:,}!{C_RESET}")
+                cfg = interactive_config_menu(ctx_total, think_on, active_port, server_running=True)
+                if cfg is not None:
+                    think_on = cfg["think"]
+                    needs_restart = (
+                        cfg["ctx"] != ctx_total
+                        or abs(cfg["ram"] - cfg["prev_ram"]) > 0.05
+                        or cfg["port"] != active_port
+                    )
+                    if needs_restart:
+                        if spawned_proc is not None:
+                            target_port = cfg["port"]
+                            print(f"{C_DIM}[INFO] Reiniciando servidor (ctx={cfg['ctx']:,}, porta={target_port})...{C_RESET}")
+                            stop_managed_server(spawned_proc, port=active_port)
+                            if not is_port_free(target_port):
+                                target_port = find_free_port(target_port + 1)
+                            active_port = target_port
+                            base_url = f"http://127.0.0.1:{active_port}"
+                            opener = make_opener(base_url)
+                            spawned_proc = start_managed_server(args.model, active_port, cfg["ctx"])
+                            try:
+                                ok = wait_for_health(opener, base_url, timeout_s=45.0)
+                            except KeyboardInterrupt:
+                                ok = False
+                            if ok:
+                                model_name, ctx_total = fetch_server_info(opener, base_url)
+                                messages.clear()
+                                ctx_used = 0
+                                print(f"{C_GREEN}[OK] Servidor recarregado em {base_url} (ctx={ctx_total:,})!{C_RESET}")
+                            else:
+                                print(f"{C_RED}[ERRO] Servidor nao respondeu no restart. Veja results/_tui_server.log.{C_RESET}")
                         else:
-                            print(f"{C_RED}[ERRO] Falha ao reiniciar servidor em ctx={new_ctx}.{C_RESET}")
-                    else:
-                        print(f"{C_YELLOW}[INFO] Novo contexto salvo ({new_ctx:,}). Reinicie o servidor externo para aplicar.{C_RESET}")
+                            print(f"{C_YELLOW}[INFO] Config salva. Reinicie o servidor externo para aplicar ctx/RAM/porta.{C_RESET}")
                 print(render_telemetry_bar(ctx_used, ctx_total, last_pp, last_tg, think_on))
                 continue
             if low == "/help":
@@ -596,7 +690,7 @@ def main() -> int:
     finally:
         if spawned_proc is not None:
             print(f"{C_DIM}Encerrando servidor local iniciado por esta sessao...{C_RESET}")
-            stop_managed_server(spawned_proc)
+            stop_managed_server(spawned_proc, port=active_port)
         else:
             print(f"{C_DIM}Ate mais! (O servidor em {base_url} continua ativo.){C_RESET}")
     return 0

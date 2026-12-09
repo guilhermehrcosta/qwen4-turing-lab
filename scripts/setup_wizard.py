@@ -145,6 +145,8 @@ def read_key() -> str:
             return "CTRL_C"
         if ch in (b"\r", b"\n"):
             return "ENTER"
+        if ch == b"\t":
+            return "TAB"
         if ch in (b"\x7f", b"\x08"):
             return "BACKSPACE"
         if ch == b"\x1b":
@@ -267,6 +269,94 @@ def tui_select(
                 n = int(key)
                 if 1 <= n <= len(options):
                     sel = n - 1
+    finally:
+        sys.stdout.write("\033[?25h")
+        sys.stdout.flush()
+
+
+def tui_tabbed_menu(
+    title: str,
+    tabs: List[Dict[str, Any]],
+    width: Optional[int] = None,
+) -> Optional[Dict[str, str]]:
+    """
+    Painel unico com tabs horizontais (←/→ ou Tab troca aba; ↑/↓ escolhe opcao;
+    Enter aplica e salva todas as abas; Esc cancela).
+    Cada tab: {"id": str, "label": str, "options": [(key, text), ...], "selected": int, "hint": str}
+    """
+    w = width or term_width()
+    cur_tab = 0
+    selections = [max(0, min(int(t.get("selected", 0)), len(t["options"]) - 1)) for t in tabs]
+
+    # Fallback simples para ambiente sem TTY
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return {t["id"]: t["options"][selections[i]][0] for i, t in enumerate(tabs)}
+
+    def build_panel_lines() -> List[str]:
+        tab_chips = []
+        for idx, t in enumerate(tabs):
+            if idx == cur_tab:
+                tab_chips.append(f"{C_BOLD}{C_CYAN}[● {t['label']}]{C_RESET}")
+            else:
+                tab_chips.append(f"{C_DIM}  {t['label']} {C_RESET}")
+        tab_bar = "  ".join(tab_chips)
+        divider = f"{C_DIM}{'─' * (w - 6)}{C_RESET}"
+
+        active = tabs[cur_tab]
+        sel_idx = selections[cur_tab]
+        lines = [tab_bar, divider]
+        if active.get("hint"):
+            lines.append(f"{C_DIM}{active['hint']}{C_RESET}")
+            lines.append("")
+
+        inner_max = w - 6
+        for i, (_, label) in enumerate(active["options"]):
+            if i == sel_idx:
+                row = f"{C_BOLD}{C_CYAN}▸ ● {label}{C_RESET}"
+                pad = max(0, inner_max - vlen(row))
+                lines.append(f"{C_BG_SEL}{truncate_ansi(row, inner_max)}{' ' * pad}{C_RESET}")
+            else:
+                lines.append(f"  {C_DIM}○{C_RESET} {label}")
+
+        lines.append("")
+        lines.append(
+            f"{C_DIM}←/→/Tab trocar aba   ↑/↓ opcao   Enter salvar & aplicar   Esc cancelar{C_RESET}"
+        )
+        return lines
+
+    prev_height = 0
+    sys.stdout.write("\033[?25l")
+    sys.stdout.flush()
+    try:
+        while True:
+            if prev_height > 0:
+                sys.stdout.write(f"\033[{prev_height}A\033[J")
+                sys.stdout.flush()
+
+            lines = build_panel_lines()
+            panel = render_panel(title, lines, width=w, border_color=C_CYAN)
+            prev_height = panel.count("\n") + 1
+            print(panel, flush=True)
+
+            key = read_key()
+            if key in ("RIGHT", "TAB"):
+                cur_tab = (cur_tab + 1) % len(tabs)
+            elif key == "LEFT":
+                cur_tab = (cur_tab - 1) % len(tabs)
+            elif key in ("UP", "k", "K"):
+                opts = tabs[cur_tab]["options"]
+                selections[cur_tab] = (selections[cur_tab] - 1) % len(opts)
+            elif key in ("DOWN", "j", "J"):
+                opts = tabs[cur_tab]["options"]
+                selections[cur_tab] = (selections[cur_tab] + 1) % len(opts)
+            elif key == "ENTER":
+                return {t["id"]: t["options"][selections[i]][0] for i, t in enumerate(tabs)}
+            elif key in ("CTRL_C", "ESC", "q", "Q"):
+                return None
+            elif key.isdigit():
+                n = int(key)
+                if 1 <= n <= len(tabs[cur_tab]["options"]):
+                    selections[cur_tab] = n - 1
     finally:
         sys.stdout.write("\033[?25h")
         sys.stdout.flush()
