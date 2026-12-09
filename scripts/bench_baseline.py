@@ -8,7 +8,8 @@ IMPORTANTE (licao real de engenharia):
   killer em PCs de 32 GB RAM.
 
 Por isso, este script usa `llama-cli` com `-dple -dexp -ot per_layer_token_embd=CPU`
-e `choom -n +900` (protegendo tmux/desktop), medindo:
+e `choom -n +900` (protegendo tmux/desktop) no Linux; no macOS (llama.cpp mainline +
+Metal) usa `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`, medindo:
   - Prefill (prompt eval tokens/sec)
   - Decode  (eval tokens/sec)
   - Pico real de VRAM (MiB)
@@ -31,6 +32,12 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import platform_utils as pu  # noqa: E402
 
 
 class ResourceMonitor:
@@ -58,17 +65,11 @@ class ResourceMonitor:
             except Exception:
                 pass
 
-            # Monitora RSS do processo filho (Linux /proc/<pid>/status)
+            # Monitora RSS do processo filho (Linux /proc/<pid>/status, macOS ps)
             if self.pid:
-                try:
-                    status_text = Path(f"/proc/{self.pid}/status").read_text(encoding="utf-8", errors="replace")
-                    m = re.search(r"VmRSS:\s+(\d+)\s+kB", status_text)
-                    if m:
-                        rss_gib = int(m.group(1)) / (1024 * 1024)
-                        if rss_gib > self.peak_ram_gib:
-                            self.peak_ram_gib = rss_gib
-                except Exception:
-                    pass
+                rss_gib = pu.process_rss_gb(self.pid)
+                if rss_gib is not None and rss_gib > self.peak_ram_gib:
+                    self.peak_ram_gib = rss_gib
 
             self._stop.wait(self.interval_s)
 
@@ -93,28 +94,30 @@ def get_gpu_label() -> str:
         ).decode("utf-8").strip()
         return out.splitlines()[0] if out else "CPU-only"
     except Exception:
+        if pu.is_apple_silicon():
+            total, _ = pu.memory_gb()
+            return f"{pu.mac_chip_name()} GPU (Metal), {total:.0f} GB unificada"
         return "CPU-only"
 
 
 def get_available_ram_gib() -> float:
     try:
-        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-            if line.startswith("MemAvailable:"):
-                kb = int(line.split()[1])
-                return round(kb / (1024 * 1024), 2)
+        return round(pu.memory_gb()[1], 2)
     except Exception:
-        pass
-    return 0.0
+        return 0.0
 
 
 def find_cli_binary(requested: str) -> Tuple[Optional[str], str]:
     if requested != "auto":
         p = shutil.which(requested) or (requested if Path(requested).exists() else None)
         return p, "custom"
-    for candidate, name in [
+    local = [
         (Path("third_party/ik_llama.cpp/build/bin/llama-cli"), "ik_llama.cpp"),
         (Path("third_party/llama.cpp/build/bin/llama-cli"), "llama.cpp"),
-    ]:
+    ]
+    if pu.is_macos():
+        local.reverse()
+    for candidate, name in local:
         if candidate.exists() and os.access(candidate, os.X_OK):
             return str(candidate), name
     found = shutil.which("llama-cli")
@@ -157,16 +160,21 @@ def main() -> int:
     parser.add_argument("--ngl", type=int, default=99, help="Camadas GPU (-ngl)")
     parser.add_argument("--ncmoe", type=int, default=40, help="Camadas MoE na CPU (--n-cpu-moe)")
     parser.add_argument("--ctx", type=int, default=4096, help="Contexto seguro para benchmark")
-    parser.add_argument("--threads", type=int, default=6, help="Threads CPU (nucleos fisicos)")
+    parser.add_argument("--threads", type=int, default=0, help="Threads CPU (0 = nucleos fisicos / de performance)")
     parser.add_argument("--tg", type=int, default=128, help="Tokens gerados no decode (-n)")
     parser.add_argument("--reps", type=int, default=1, help="Repeticoes para media")
     parser.add_argument("--ram-headroom", type=float, default=6.0, help="Folga obrigatoria de RAM livre (GiB, padrao: 6.0)")
     parser.add_argument("--extra-args", default="", help="Flags extras opcionais")
     args = parser.parse_args()
 
+    if args.threads <= 0:
+        from doctor import detect_cpu  # noqa: E402
+
+        args.threads = max(1, detect_cpu().physical_cores)
+
     cli_bin, engine_name = find_cli_binary(args.llama_cli)
     if not cli_bin:
-        print("[ERRO] Binario 'llama-cli' nao encontrado. Compile com: make setup-ik-llama")
+        print("[ERRO] Binario 'llama-cli' nao encontrado. Compile com: make setup")
         return 1
 
     model_path = Path(args.model)
@@ -186,7 +194,13 @@ def main() -> int:
     has_dple = "-dple" in help_text
     ram_cap_gib = int(max(4.0, avail_ram - args.ram_headroom)) if avail_ram > 0 else 0
     ram_high_gib = max(4, ram_cap_gib - 2) if ram_cap_gib > 0 else 0
-    if avail_ram > 0 and ram_cap_gib < 12:
+    if pu.is_macos() and avail_ram > 0 and ram_cap_gib < 12:
+        # Sem cgroup no macOS: nao ha teto rigido a aplicar, entao so avisamos
+        print(
+            f"[AVISO] Apenas {avail_ram:.1f} GiB livres agora. No macOS nao ha teto de RAM (cgroup); "
+            "feche apps pesados — experts que nao couberem serao lidos do SSD (mais lento)."
+        )
+    elif avail_ram > 0 and ram_cap_gib < 12:
         print(
             f"[BLOQUEADO PELO GUARDRAIL DE RAM] Com {args.ram_headroom:.1f} GiB de folga, "
             f"sobram apenas {ram_cap_gib} GiB para o modelo (RAM livre: {avail_ram:.1f} GiB)."
@@ -224,6 +238,16 @@ def main() -> int:
         cmd.extend(["-ot", "per_layer_token_embd=CPU"])
     if has_dple:
         cmd.append("-dple")
+    elif "--load-mode" in help_text:
+        # llama.cpp mainline (guia Unsloth Qwen4): Engram lido sob demanda do SSD
+        cmd.extend(["--load-mode", "mmap"])
+        if "--lazy-mode" in help_text:
+            cmd.extend(["--lazy-mode", "on"])
+    # llama-cli mainline entra em modo conversa por padrao; benchmark precisa de 1 turno so
+    if "-no-cnv" in help_text:
+        cmd.append("-no-cnv")
+    elif "--single-turn" in help_text:
+        cmd.append("--single-turn")
     if "-dexp" in help_text:
         cmd.append("-dexp")
     if args.ncmoe > 0:
@@ -325,6 +349,7 @@ def main() -> int:
             "ctx": args.ctx,
             "threads": args.threads,
             "dple": has_dple,
+            "platform": pu.system(),
             "dexp": ("-dexp" in help_text),
             "pp_tokens": last_pp_tok,
             "tg_tokens": last_tg_tok or args.tg,

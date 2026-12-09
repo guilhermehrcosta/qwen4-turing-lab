@@ -7,8 +7,8 @@ para conversar com o servidor local (`make run` / `make run-128k`) exibindo
 em tempo real:
   - Prefill tok/s & Decode tok/s (do servidor + streaming ao vivo)
   - Uso de contexto (tokens usados / limite do slot em %)
-  - VRAM usada e livre (nvidia-smi)
-  - RAM livre (Linux /proc/meminfo)
+  - VRAM usada e livre (nvidia-smi) — ou memoria unificada no Apple Silicon
+  - RAM livre (Linux /proc/meminfo ou macOS vm_stat)
 
 Comandos no chat:
   /think on|off   Ativa ou desativa modo de raciocinio (<think>) do Qwen4
@@ -38,6 +38,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from doctor import detect_gpu  # noqa: E402
+import platform_utils as pu  # noqa: E402
 from run_safe import find_free_port, is_port_free  # noqa: E402
 from setup_wizard import PROFILE_PATH, ask_choice, build_ctx_options, tui_tabbed_menu  # noqa: E402
 
@@ -76,37 +77,23 @@ def get_vram_stats() -> Tuple[Optional[float], Optional[float], Optional[float]]
 
 
 def get_ram_stats() -> Tuple[Optional[float], Optional[float], Optional[float]]:
-    """Retorna (used_gb, avail_gb, total_gb) no mesmo formato do `free`."""
+    """Retorna (used_gb, avail_gb, total_gb) no mesmo formato do `free` (Linux ou macOS)."""
     try:
-        mem: Dict[str, int] = {}
-        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-            if ":" in line:
-                k, v = line.split(":", 1)
-                mem[k.strip()] = int(v.strip().split()[0])
-        total_kb = mem.get("MemTotal", 0)
-        avail_kb = mem.get("MemAvailable", 0)
-        used_kb = max(0, total_kb - avail_kb)
-        total = round(total_kb / (1024 * 1024), 1)
-        avail = round(avail_kb / (1024 * 1024), 1)
-        used = round(used_kb / (1024 * 1024), 1)
-        return used, avail, total
+        total, avail = pu.memory_gb()
+        if total <= 0:
+            return None, None, None
+        return round(max(0.0, total - avail), 1), round(avail, 1), round(total, 1)
     except Exception:
         return None, None, None
 
 
 def get_llm_process_mem() -> Tuple[Optional[float], Optional[float]]:
-    """Retorna (rss_anon_gb, rss_file_mmap_gb) do llama-server local, se encontrado."""
+    """Retorna (rss_anon_gb, rss_file_mmap_gb) do llama-server local (macOS: RSS total, mmap=None)."""
     try:
-        out = subprocess.check_output(["pgrep", "-x", "llama-server"], stderr=subprocess.DEVNULL, timeout=1.0).decode().strip()
-        if not out:
+        pid = pu.find_pid("llama-server")
+        if pid is None:
             return None, None
-        pid = out.splitlines()[0].strip()
-        status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
-        m_anon = re.search(r"^RssAnon:\s+(\d+)\s+kB", status, re.MULTILINE)
-        m_file = re.search(r"^RssFile:\s+(\d+)\s+kB", status, re.MULTILINE)
-        anon_gb = round(int(m_anon.group(1)) / (1024 * 1024), 1) if m_anon else None
-        file_gb = round(int(m_file.group(1)) / (1024 * 1024), 1) if m_file else None
-        return anon_gb, file_gb
+        return pu.process_mem_split_gb(pid)
     except Exception:
         return None, None
 
@@ -203,6 +190,7 @@ def render_telemetry_bar(
     tg_str = f"{decode_tps:.1f}" if decode_tps is not None else "-"
 
     vram_str = f"{v_used:.2f}/{v_tot:.1f}GB ({v_free:.2f}GB free)" if v_tot else "N/A"
+    unified = pu.is_apple_silicon()
     ram_str = f"{r_used:.1f}/{r_tot:.1f}GB ({r_avail:.1f}GB free)" if r_tot else "N/A"
     think_str = f"{C_YELLOW}ON{C_RESET}" if think_on else f"{C_DIM}OFF{C_RESET}"
 
@@ -216,12 +204,18 @@ def render_telemetry_bar(
         f"{C_CYAN}Ctx:{C_RESET} {ctx_str}",
         f"{C_CYAN}Think:{C_RESET} {think_str}",
     ]
-    hw_blocks = [
-        f"{C_MAGENTA}VRAM:{C_RESET} {vram_str}",
-        f"{C_MAGENTA}RAM:{C_RESET} {ram_str}",
-    ]
+    if unified:
+        # Apple Silicon: GPU e CPU dividem o mesmo pool — mostra so a memoria unificada
+        hw_blocks = [f"{C_MAGENTA}Mem (unificada):{C_RESET} {ram_str}"]
+    else:
+        hw_blocks = [
+            f"{C_MAGENTA}VRAM:{C_RESET} {vram_str}",
+            f"{C_MAGENTA}RAM:{C_RESET} {ram_str}",
+        ]
     if llm_anon is not None and llm_mmap is not None:
         hw_blocks.append(f"{C_MAGENTA}LLM:{C_RESET} {llm_anon:.1f}GB + {llm_mmap:.1f}GB mmap")
+    elif llm_anon is not None:
+        hw_blocks.append(f"{C_MAGENTA}LLM (RSS):{C_RESET} {llm_anon:.1f}GB")
 
     body_lines = pack_blocks(perf_blocks, width) + pack_blocks(hw_blocks, width)
     return "\n".join([sep, *body_lines, sep])
@@ -350,16 +344,8 @@ def wait_for_health(opener: urllib.request.OpenerDirector, base_url: str, timeou
 
 
 def open_in_browser(url: str) -> None:
-    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+    if not pu.open_url(url):
         print(f"{C_DIM}[INFO] Abra no navegador: {url}{C_RESET}")
-        return
-    if shutil.which("xdg-open"):
-        subprocess.Popen(
-            ["xdg-open", url],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
 
 
 def load_saved_profile() -> Dict[str, Any]:
@@ -440,7 +426,10 @@ def interactive_config_menu(
     if gpu.detected and server_running:
         effective_vram_free = max(gpu.vram_free_gb, round(gpu.vram_gb - 0.65, 2))
 
-    ctx_opts, ctx_idx = build_ctx_options(effective_vram_free, gpu.detected, current_ctx=current_ctx)
+    _ram_total, _ = pu.memory_gb()
+    ctx_opts, ctx_idx = build_ctx_options(
+        effective_vram_free, gpu.detected, current_ctx=current_ctx, backend=gpu.backend, ram_total_gb=_ram_total
+    )
 
     ram_raw = [
         ("6.0", "6 GB livres — equilibrio seguro"),
@@ -482,7 +471,9 @@ def interactive_config_menu(
             "label": "Contexto",
             "options": ctx_opts,
             "selected": ctx_idx,
-            "hint": "Contextos menores liberam mais VRAM para o ClassLRU Cache (+70-80% tok/s!).",
+            "hint": "Contextos menores deixam mais memoria unificada para os experts (menos leitura do SSD)."
+            if gpu.backend == "metal"
+            else "Contextos menores liberam mais VRAM para o ClassLRU Cache (+70-80% tok/s!).",
         },
         {
             "id": "cache",
@@ -496,7 +487,9 @@ def interactive_config_menu(
             "label": "Folga RAM",
             "options": ram_opts,
             "selected": ram_idx,
-            "hint": "Teto fisico via cgroup v2 (Swap=0) mantendo essa folga livre pro SO.",
+            "hint": "Teto fisico via cgroup v2 (Swap=0) mantendo essa folga livre pro SO."
+            if pu.is_linux()
+            else "macOS nao tem cgroup: folga usada so como referencia nos avisos.",
         },
         {
             "id": "think",
@@ -514,13 +507,17 @@ def interactive_config_menu(
         },
     ]
 
+    if gpu.backend != "cuda":
+        # ClassLRU (--moe-cache-mib) so existe no ik_llama.cpp com CUDA
+        tabs = [t for t in tabs if t["id"] != "cache"]
+
     result = tui_tabbed_menu("Configuracao (←/→ ou Tab entre abas)", tabs)
     if result is None:
         print(f"{C_DIM}[Cancelado]{C_RESET}")
         return None
 
     new_ctx = int(result["ctx"])
-    new_cache = result["cache"]
+    new_cache = result.get("cache", cur_cache)
     new_ram = float(result["ram"])
     new_think = result["think"] == "on"
     new_port = int(result["port"])
@@ -584,7 +581,10 @@ def main() -> int:
         if effective_ctx <= 0 and (not saved_prof.get("configured_by_user")) and sys.stdin.isatty():
             gpu = detect_gpu()
             print(f"\n{C_BOLD}{C_CYAN}[Primeira execucao]{C_RESET} Escolha seu contexto padrao (pode mudar depois com /config):")
-            ctx_opts, rec_idx = build_ctx_options(gpu.vram_free_gb, gpu.detected)
+            _ram_total, _ = pu.memory_gb()
+            ctx_opts, rec_idx = build_ctx_options(
+                gpu.vram_free_gb, gpu.detected, backend=gpu.backend, ram_total_gb=_ram_total
+            )
             effective_ctx = int(ask_choice("Contexto padrao", ctx_opts, default_idx=rec_idx))
             save_profile_fields({"recommended_ctx": effective_ctx, "configured_by_user": True})
             print(f"{C_GREEN}[OK] Contexto padrao {effective_ctx} salvo.{C_RESET}")
@@ -592,7 +592,8 @@ def main() -> int:
         ctx_label = str(effective_ctx) if effective_ctx > 0 else str(saved_prof.get("recommended_ctx", "auto"))
         print(f"{C_DIM}[INFO] Subindo servidor seguro (ctx={ctx_label}) em {base_url}...{C_RESET}")
         spawned_proc = start_managed_server(args.model, active_port, effective_ctx)
-        server_up = wait_for_health(opener, base_url, timeout_s=45.0)
+        # Modelos grandes via mmap (ex.: Mac 16 GB lendo do SSD) podem levar minutos para carregar
+        server_up = wait_for_health(opener, base_url, timeout_s=300.0 if pu.is_macos() else 90.0)
         if not server_up:
             print(f"{C_RED}[ERRO] O servidor nao respondeu a tempo. Veja results/_tui_server.log.{C_RESET}")
             stop_managed_server(spawned_proc)

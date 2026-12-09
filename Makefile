@@ -35,10 +35,13 @@ help:
 	@echo "  make download          Baixa o quant configurado (ou QUANT=UD-IQ2_XXS)"
 	@echo "  make bench             Benchmark protegido (cgroup + -dple -dexp + choom)"
 	@echo "  make quality           Suite de 8 prompts de qualidade contra o servidor local"
-	@echo "  make roofline          Compila e roda o micro-benchmark CUDA/DDR4/NVMe (Fase 2 PoC)"
+	@echo "  make roofline          Compila e roda o micro-benchmark CUDA/DDR4/NVMe (Fase 2 PoC, so Linux+NVIDIA)"
 	@echo "  make compare           Compara JSONs de benchmark em results/ lado a lado"
 	@echo "  make privacy-check     Garante zero paths pessoais ou segredos antes do git push"
 	@echo "  make clean             Remove caches temporarios Python"
+	@echo ""
+	@echo "  Plataformas: Linux (CUDA/CPU, ik_llama.cpp) e macOS Apple Silicon (Metal, llama.cpp)."
+	@echo "  O setup detecta o sistema e escolhe engine/flags automaticamente."
 	@echo ""
 
 install: setup
@@ -127,6 +130,11 @@ compare:
 	@$(PYTHON) scripts/compare_runs.py
 
 roofline:
+	@if [ "$$(uname -s)" = "Darwin" ]; then \
+		echo "[INFO] make roofline mede CUDA/DDR4 (GTX 1660 SUPER) e nao se aplica ao Apple Silicon."; \
+		echo "       No Mac use: make bench (decode/prefill reais via llama.cpp + Metal)."; \
+		exit 0; \
+	fi
 	@command -v nvcc >/dev/null 2>&1 || { echo "[ERRO] nvcc (CUDA Toolkit) necessario para make roofline."; exit 1; }
 	@ARCH=$$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d ' .'); \
 	echo "[INFO] Compilando engine/poc/roofline_bench.cu para sm_$$ARCH..."; \

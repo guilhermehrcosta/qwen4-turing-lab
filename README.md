@@ -166,9 +166,17 @@ VRAM: 4.56/6.0GB (1.06GB free)  |  RAM: 5.3/31.2GB (25.9GB free)  |  LLM: 2.1GB 
 
 ## Quick Start (2 Commands)
 
+The same commands work on **Linux (NVIDIA/CUDA or CPU-only)** and **macOS (Apple Silicon/Metal)** — the scripts detect the platform and pick the right engine and flags.
+
 **Prerequisites (Ubuntu/Debian):**
 ```bash
 sudo apt update && sudo apt install -y cmake ninja-build nvidia-cuda-toolkit libcurl4-openssl-dev
+```
+
+**Prerequisites (macOS, Apple Silicon):**
+```bash
+xcode-select --install   # clang + Metal SDK + git
+brew install cmake
 ```
 
 **Install & Run:**
@@ -184,11 +192,40 @@ make full   # Opens Web UI + Terminal TUI together
 
 ---
 
+## macOS (Apple Silicon) Support
+
+On a Mac, `make setup` builds **mainline `llama.cpp` with Metal** (`third_party/llama.cpp`) instead of `ik_llama.cpp` — Qwen4 support landed in mainline, and the Turing SM 7.5 patch / ClassLRU cache are CUDA-only. Everything else (`make doctor`, `make dry`, `make cli`, `make web`, `make full`, `make bench`, `make quality`) works unchanged.
+
+What changes under the hood ([scripts/platform_utils.py](scripts/platform_utils.py)):
+
+| Topic | Linux (CUDA) | macOS (Apple Silicon) |
+| :--- | :--- | :--- |
+| Engine | `ik_llama.cpp` + SM 7.5 patch | mainline `llama.cpp`, Metal on by default |
+| Engram on SSD | `-dple -dexp -ot per_layer_token_embd=CPU` | `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU` (Unsloth Qwen4 guide) |
+| GPU memory budget | free VRAM via `nvidia-smi` | Metal working set (~2/3 of unified RAM, or `iogpu.wired_limit_mb`) |
+| Expert split | `--n-cpu-moe` from VRAM tiers | `--n-cpu-moe` computed from working set − core − KV cache |
+| ClassLRU VRAM cache | auto (`--moe-cache-mib`) | disabled (CUDA-only) |
+| KV cache Q8_0 | ≥ 64K on ≤ 8 GB GPUs | ≥ 32K on ≤ 24 GB working set |
+| OOM protection | cgroup v2 `MemoryMax` + `choom` | not available on macOS → explicit warnings instead |
+| Telemetry | `nvidia-smi`, `/proc` | `sysctl`, `vm_stat`, `ps` (unified memory) |
+
+**Realistic expectations by Mac memory** (`make doctor` prints a per-machine estimate):
+
+| Unified memory | Quant | Notes |
+| :--- | :--- | :--- |
+| **16 GB** | `UD-IQ2_XXS` | Tight: backbone (~13.8 GB) exceeds usable RAM, so some experts are paged from the SSD every token. Expect single-digit to low-teens tok/s, visible quality loss on code/JSON, and high memory pressure — close heavy apps and keep context at 8K. |
+| **24 GB** | `UD-IQ3_XXS` | Usable; 16K context. |
+| **32 GB+** | `UD-IQ4_XS` / `UD-Q4_K_XL` | Comfortable; 32K context with Q8_0 KV cache. |
+
+> Tip: on 16–24 GB Macs you can let the GPU use more of the unified memory with `sudo sysctl iogpu.wired_limit_mb=<MB>` (resets on reboot). `make doctor` picks the new limit up automatically. Leave at least ~4 GB for macOS.
+
+---
+
 ## Make Commands Reference
 
 | Command | Description |
 | :--- | :--- |
-| `make setup` *(alias `make install`)* | Interactive TUI wizard: checks hardware & `apt` deps, picks quant/context/RAM headroom, compiles `ik_llama.cpp` (+ SM 7.5 patch) with progress bar, and downloads GGUF shards. |
+| `make setup` *(alias `make install`)* | Interactive TUI wizard: checks hardware & `apt`/`brew` deps, picks quant/context/RAM headroom, compiles `ik_llama.cpp` (+ SM 7.5 patch) on Linux or `llama.cpp` with Metal on macOS, and downloads GGUF shards. |
 | `make config` | Quick interactive config switcher (quant, context, RAM headroom) without rebuilding. |
 | `make cli` *(alias `make chat`)* | Pure-stdlib terminal chat TUI with live `tok/s`, context `%`, VRAM, RAM, `LLM mmap`, and live `/config` tabbed panel. |
 | `make web` | Starts the guardrail-protected server (auto-avoiding busy ports) and opens the Web UI. |
@@ -198,7 +235,7 @@ make full   # Opens Web UI + Terminal TUI together
 | `make dry` | Prints the exact safe command and explains every flag without launching anything. |
 | `make bench` | Runs the cgroup-protected reproducible benchmark (`prefill`, `decode`, VRAM, RAM). |
 | `make quality` | Runs the 8-prompt deterministic quality suite (`eval/prompts.json`). |
-| `make roofline` | Compiles and runs the SM 7.5 CUDA/DDR4/NVMe roofline micro-benchmark ([engine/poc/roofline_bench.cu](engine/poc/roofline_bench.cu)). |
+| `make roofline` | Compiles and runs the SM 7.5 CUDA/DDR4/NVMe roofline micro-benchmark ([engine/poc/roofline_bench.cu](engine/poc/roofline_bench.cu)). Linux + NVIDIA only. |
 | `make compare` | Prints a Markdown comparison table across benchmark JSON runs in `results/`. |
 | `make privacy-check` | Scans all tracked files for accidental local user paths or secrets before pushing. |
 
@@ -212,6 +249,7 @@ qwen4-turing-lab/
 ├── patches/
 │   └── ik_llama_sm75_bf16.patch    # Turing SM 7.5 BF16 intrinsic compatibility patch
 ├── scripts/
+│   ├── platform_utils.py           # Linux/macOS helpers (sysctl, vm_stat, Metal working set, /proc, browser)
 │   ├── setup_wizard.py             # Horizontal stepper panel wizard + arrow-key/tabbed selectors
 │   ├── doctor.py                   # Live VRAM/RAM/CPU/NVMe diagnostics & tok/s estimator
 │   ├── run_safe.py                 # Safe launcher (cgroup v2, choom, -dple/-dexp, port auto-fallback)
@@ -239,6 +277,7 @@ qwen4-turing-lab/
 - [x] **Phase 0:** Diagnostics, feasibility estimator, privacy checks, and zero-dependency terminal TUI
 - [x] **Phase 1:** Reproducible `ik_llama.cpp` baseline on GTX 1660 SUPER 6 GB (**31.4 tok/s** decode, **128K context**, **8/8 quality**, Turing SM 7.5 patch + kernel OOM guardrails)
 - [x] **Phase 2:** Bare-metal SM 7.5 roofline PoC (`make roofline`), empirical verdict on custom C/CUDA vs. ARM NPUs ([docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)), and auto-budgeted **ClassLRU VRAM Expert Cache (`cpu-share 0.92`)** unlocking **41.81 tok/s (+79.9%)**
+- [x] **Cross-platform:** macOS Apple Silicon support (mainline `llama.cpp` + Metal, unified-memory budgeting, SSD Engram via `--load-mode mmap --lazy-mode on`)
 - [ ] **Future Experiments:** Async NVMe Engram prefetch (`io_uring`) & speculative drafting (`DFlash2` / MTP head) evaluation on Turing SM 7.5
 
 ---

@@ -44,6 +44,7 @@ from doctor import (  # noqa: E402
     estimate_quant,
     save_hardware_profile,
 )
+import platform_utils as pu  # noqa: E402
 
 C_RESET = "\033[0m"
 C_BOLD = "\033[1m"
@@ -376,10 +377,49 @@ def load_existing_profile() -> Dict[str, Any]:
     return {}
 
 
+def build_metal_ctx_options(
+    ram_total_gb: float, current_ctx: Optional[int] = None
+) -> Tuple[List[Tuple[str, str]], int]:
+    """Opcoes de contexto para Apple Silicon (KV cache disputa a memoria unificada com o modelo)."""
+    candidates = [
+        ("8192", "8k   (F16) ", 0.26, "minimo de memoria — recomendado em Macs de 16 GB"),
+        ("16384", "16k  (F16) ", 0.44, "equilibrio para 24 GB"),
+        ("32768", "32k  (Q8_0)", 0.52, "contexto longo (32 GB+)"),
+        ("65536", "64k  (Q8_0)", 0.96, "contexto gigante (48 GB+)"),
+    ]
+    if ram_total_gb >= 48:
+        rec_idx = 3
+    elif ram_total_gb >= 30:
+        rec_idx = 2
+    elif ram_total_gb >= 22:
+        rec_idx = 1
+    else:
+        rec_idx = 0
+    default_idx = rec_idx
+    opts: List[Tuple[str, str]] = []
+    for idx, (val, tag, kv_gb, note) in enumerate(candidates):
+        tags = []
+        if current_ctx and int(val) == current_ctx:
+            tags.append(f"{C_YELLOW}Atual{C_RESET}")
+            default_idx = idx
+        if idx == rec_idx:
+            tags.append(f"{C_GREEN}Rec.{C_RESET}")
+        tag_s = f" [{ ' · '.join(tags) }]" if tags else ""
+        color = C_GREEN if idx <= rec_idx else (C_YELLOW if idx == rec_idx + 1 else C_RED)
+        opts.append((val, f"{tag} | {color}KV ~{kv_gb:.2f}GB{C_RESET} | {note}{tag_s}"))
+    return opts, default_idx
+
+
 def build_ctx_options(
-    vram_free_gb: float, has_gpu: bool, current_ctx: Optional[int] = None
+    vram_free_gb: float,
+    has_gpu: bool,
+    current_ctx: Optional[int] = None,
+    backend: str = "cuda",
+    ram_total_gb: float = 0.0,
 ) -> Tuple[List[Tuple[str, str]], int]:
     """Monta opcoes de contexto com estimativa de VRAM restante e tag [Atual]."""
+    if backend == "metal":
+        return build_metal_ctx_options(ram_total_gb, current_ctx)
     if not has_gpu or vram_free_gb < 3.0:
         raw_opts = [
             ("4096", "4k   (4096)  — CPU-only leve"),
@@ -434,8 +474,13 @@ def build_ctx_options(
     return opts, default_idx
 
 
+def engine_name() -> str:
+    """macOS -> llama.cpp mainline (Metal); Linux -> ik_llama.cpp (CUDA/CPU, patch SM 7.5)."""
+    return "llama.cpp" if pu.is_macos() else "ik_llama.cpp"
+
+
 def is_engine_built() -> bool:
-    bin_path = Path("third_party/ik_llama.cpp/build/bin/llama-server")
+    bin_path = Path(f"third_party/{engine_name()}/build/bin/llama-server")
     return bin_path.exists() and os.access(bin_path, os.X_OK)
 
 
@@ -461,6 +506,14 @@ def format_apt_missing(gpu_detected: bool, tools: Dict[str, bool]) -> Tuple[List
             apt_pkgs.append(pkg)
         return f"{C_GREEN}✓ {name}{C_RESET}" if ok else f"{C_RED}✗ {name}{C_RESET}"
 
+    if pu.is_macos():
+        # Xcode Command Line Tools trazem git + clang + Metal SDK; cmake vem do Homebrew
+        checks.append(badge("git", tools.get("git", False), "xcode-clt"))
+        checks.append(badge("clang", tools.get("clang", False), "xcode-clt"))
+        checks.append(badge("cmake", tools.get("cmake", False), "cmake"))
+        checks.append(badge("brew", tools.get("brew", False)))
+        return checks, apt_pkgs
+
     checks.append(badge("git", tools.get("git", False), "git"))
     checks.append(badge("g++", tools.get("g++", False), "build-essential"))
     checks.append(badge("cmake", tools.get("cmake", False), "cmake"))
@@ -478,15 +531,33 @@ def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
                 [
                     f"{C_RED}✗ `cmake` nao foi encontrado no PATH.{C_RESET}",
                     "",
-                    "Instale no Ubuntu/Debian:",
-                    f"  {C_BOLD}sudo apt update && sudo apt install -y cmake ninja-build nvidia-cuda-toolkit libcurl4-openssl-dev{C_RESET}",
+                    "Instale no macOS:" if pu.is_macos() else "Instale no Ubuntu/Debian:",
+                    f"  {C_BOLD}xcode-select --install && brew install cmake{C_RESET}"
+                    if pu.is_macos()
+                    else f"  {C_BOLD}sudo apt update && sudo apt install -y cmake ninja-build nvidia-cuda-toolkit libcurl4-openssl-dev{C_RESET}",
                 ],
                 border_color=C_RED,
             )
         )
         return False
 
-    if cuda_arch != "cpu" and not shutil.which("nvcc"):
+    is_metal = cuda_arch == "metal" or pu.is_macos()
+    if is_metal and not (shutil.which("clang") or shutil.which("xcrun")):
+        print(
+            render_panel(
+                "Pre-requisito ausente: Xcode Command Line Tools",
+                [
+                    f"{C_RED}✗ Compilador clang / SDK Metal nao encontrados.{C_RESET}",
+                    "",
+                    "Instale com:",
+                    f"  {C_BOLD}xcode-select --install{C_RESET}",
+                ],
+                border_color=C_RED,
+            )
+        )
+        return False
+
+    if (not is_metal) and cuda_arch != "cpu" and not shutil.which("nvcc"):
         print(
             render_panel(
                 "Pre-requisito ausente: CUDA Toolkit (nvcc)",
@@ -504,7 +575,11 @@ def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
     Path("third_party").mkdir(parents=True, exist_ok=True)
     Path("results").mkdir(parents=True, exist_ok=True)
     build_log_path = Path("results/_build.log")
-    repo_dir = Path("third_party/ik_llama.cpp")
+    engine = "llama.cpp" if is_metal else "ik_llama.cpp"
+    repo_dir = Path(f"third_party/{engine}")
+    repo_url = (
+        "https://github.com/ggml-org/llama.cpp.git" if is_metal else "https://github.com/ikawrakow/ik_llama.cpp.git"
+    )
 
     def draw_build_panel(stage: str, pct: int, detail: str) -> None:
         if sys.stdout.isatty():
@@ -514,7 +589,7 @@ def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
                 print()
         print(
             render_panel(
-                "Passo 5 — Compilando ik_llama.cpp",
+                f"Passo 5 — Compilando {engine}" + (" (Metal)" if is_metal else ""),
                 [
                     f"{C_CYAN}Etapa  :{C_RESET} {stage}",
                     f"{C_CYAN}Progres:{C_RESET} {render_progress_bar(pct)}",
@@ -536,9 +611,9 @@ def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
 
     with open(build_log_path, "w", encoding="utf-8") as logf:
         if not repo_dir.exists():
-            draw_build_panel("Clonando repositorio ik_llama.cpp", 2, "git clone github.com/ikawrakow/ik_llama.cpp")
+            draw_build_panel(f"Clonando repositorio {engine}", 2, f"git clone {repo_url}")
             p = subprocess.run(
-                ["git", "clone", "--depth", "1", "https://github.com/ikawrakow/ik_llama.cpp.git", str(repo_dir)],
+                ["git", "clone", "--depth", "1", repo_url, str(repo_dir)],
                 stdout=logf,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -548,7 +623,7 @@ def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
                 return False
 
         patch = Path("patches/ik_llama_sm75_bf16.patch").resolve()
-        if patch.exists():
+        if (not is_metal) and patch.exists():
             chk = subprocess.run(["git", "-C", str(repo_dir), "apply", "--check", str(patch)], stderr=subprocess.DEVNULL)
             if chk.returncode == 0:
                 draw_build_panel("Aplicando patch Turing SM 7.5 (BF16)", 5, "patches/ik_llama_sm75_bf16.patch")
@@ -563,12 +638,16 @@ def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
             "-DGGML_NATIVE=ON",
             "-DGGML_BLAS=OFF",
         ]
-        if cuda_arch == "cpu":
+        if is_metal:
+            # Guia Unsloth Qwen4: Metal ja vem ligado no Apple Silicon; binarios estaticos
+            cmake_cmd.extend(["-DGGML_METAL=ON", "-DGGML_CUDA=OFF", "-DBUILD_SHARED_LIBS=OFF"])
+        elif cuda_arch == "cpu":
             cmake_cmd.append("-DGGML_CUDA=OFF")
         else:
             cmake_cmd.extend(["-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}"])
 
-        draw_build_panel(f"Configurando CMake (CUDA_ARCH={cuda_arch})", 8, " ".join(cmake_cmd[:6]) + " ...")
+        draw_build_panel(
+            "Configurando CMake (Metal)" if is_metal else f"Configurando CMake (CUDA_ARCH={cuda_arch})", 8, " ".join(cmake_cmd[:6]) + " ...")
         p = subprocess.run(cmake_cmd, stdout=logf, stderr=subprocess.STDOUT, text=True)
         if p.returncode != 0:
             show_build_error("cmake configure", build_log_path.read_text(errors="replace").splitlines())
@@ -587,7 +666,7 @@ def run_build_step(cuda_arch: str, stepper_block: str = "") -> bool:
             "llama-cli",
             "llama-bench",
         ]
-        draw_build_panel(f"Compilando binarios (-j{jobs})", 10, "Aguardando nvcc/g++...")
+        draw_build_panel(f"Compilando binarios (-j{jobs})", 10, "Aguardando clang/Metal..." if is_metal else "Aguardando nvcc/g++...")
         proc = subprocess.Popen(build_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
         last_pct = 10
         pct_re = re.compile(r"\[\s*(\d+)%\]\s*(.+)")
@@ -703,12 +782,10 @@ def main() -> int:
             f"{C_CYAN}RAM  :{C_RESET} {mem.ram_available_gb:.1f}/{mem.ram_total_gb:.1f} GB livres",
             f"{C_CYAN}Disco:{C_RESET} {storage.free_gb:.1f} GB livres ({storage.storage_class})",
             f"{C_CYAN}Deps :{C_RESET} {'  '.join(dep_badges)}",
-            f"{C_CYAN}Build:{C_RESET} {f'{C_GREEN}✓ ik_llama.cpp pronto{C_RESET}' if is_engine_built() else f'{C_YELLOW}○ ainda nao compilado{C_RESET}'}",
+            f"{C_CYAN}Build:{C_RESET} {f'{C_GREEN}✓ {engine_name()} pronto{C_RESET}' if is_engine_built() else f'{C_YELLOW}○ {engine_name()} ainda nao compilado{C_RESET}'}",
         ]
         if missing_apt and not is_engine_built():
-            hw_lines.append(
-                f"{C_YELLOW}Falta apt:{C_RESET} sudo apt install -y {' '.join(missing_apt)}"
-            )
+            hw_lines.append(f"{C_YELLOW}Instale:{C_RESET} {pu.install_hint(missing_apt)}")
         if has_existing:
             hw_lines.append(
                 f"{C_GREEN}Perfil atual:{C_RESET} {cur_quant} @ {cur_ctx} ctx | {cur_ram:.0f} GB RAM livres (Enter mantem)"
@@ -731,6 +808,9 @@ def main() -> int:
         # ── Passo 2: Quantizacao ───────────────────────────────────────────
         quant_opts: List[Tuple[str, str]] = []
         default_q_idx = 0
+        # Sem nenhum "RECOMENDADO" (ex.: Mac 16 GB), usa o quant viavel indicado pelo doctor
+        has_rec_status = any(e["status"] == "RECOMENDADO" for e in estimates)
+        fallback_rec = str(base_profile.get("recommended_quant", ""))
         for idx, e in enumerate(estimates):
             q_key = e["quant"].split()[0]
             if q_key == "IQ1_S":
@@ -739,9 +819,10 @@ def main() -> int:
             if cur_quant and q_key == cur_quant:
                 tags.append(f"{C_YELLOW}Atual{C_RESET}")
                 default_q_idx = idx
-            elif (not cur_quant) and e["status"] == "RECOMENDADO":
+            is_rec = (e["status"] == "RECOMENDADO") or ((not has_rec_status) and q_key == fallback_rec)
+            if (not cur_quant) and is_rec:
                 default_q_idx = idx
-            if e["status"] == "RECOMENDADO":
+            if is_rec:
                 tags.append(f"{C_GREEN}Rec.{C_RESET}")
             if is_model_downloaded(q_key):
                 tags.append(f"{C_CYAN}Baixado{C_RESET}")
@@ -753,12 +834,18 @@ def main() -> int:
             "Passo 2 — Quantizacao do Qwen4-35B-A3B (+ Engram NVMe)",
             quant_opts,
             default_idx=default_q_idx,
-            subtitle_lines=[f"{C_DIM}Todos os quants deixam o Engram (10.7 GiB) no NVMe via -dple.{C_RESET}"],
+            subtitle_lines=[
+                f"{C_DIM}Todos os quants deixam o Engram (10.7 GiB) no SSD via "
+                + ("--load-mode mmap --lazy-mode on" if gpu.backend == "metal" else "-dple")
+                + f".{C_RESET}"
+            ],
             header_block=render_stepper(steps, 1),
         )
 
         # ── Passo 3: Contexto ──────────────────────────────────────────────
-        ctx_opts, default_ctx_idx = build_ctx_options(gpu.vram_free_gb, gpu.detected, current_ctx=cur_ctx)
+        ctx_opts, default_ctx_idx = build_ctx_options(
+            gpu.vram_free_gb, gpu.detected, current_ctx=cur_ctx, backend=gpu.backend, ram_total_gb=mem.ram_total_gb
+        )
         chosen_ctx = int(
             tui_select(
                 "Passo 3 — Contexto padrao (usado em make cli / web / full)",
@@ -791,11 +878,13 @@ def main() -> int:
 
         chosen_ram_headroom = float(
             tui_select(
-                "Passo 4 — Folga minima de RAM pro SO (cgroup v2, Swap=0)",
+                "Passo 4 — Folga minima de RAM pro SO" + ("" if pu.is_macos() else " (cgroup v2, Swap=0)"),
                 ram_opts,
                 default_idx=default_ram_idx,
                 subtitle_lines=[
                     f"{C_DIM}O kernel Linux garante fisicamente essa folga e protege seu tmux/desktop.{C_RESET}"
+                    if pu.is_linux()
+                    else f"{C_DIM}macOS nao tem cgroup: a folga e usada como referencia nos avisos (sem teto rigido).{C_RESET}"
                 ],
                 header_block=render_stepper(steps, 3),
             )
@@ -820,7 +909,8 @@ def main() -> int:
                     [
                         f"{C_GREEN}✓{C_RESET} Quant    : {C_BOLD}{chosen_quant}{C_RESET}",
                         f"{C_GREEN}✓{C_RESET} Contexto : {C_BOLD}{chosen_ctx:,}{C_RESET}",
-                        f"{C_GREEN}✓{C_RESET} Folga RAM: {C_BOLD}{chosen_ram_headroom:.0f} GB{C_RESET} (cgroup v2, Swap=0)",
+                        f"{C_GREEN}✓{C_RESET} Folga RAM: {C_BOLD}{chosen_ram_headroom:.0f} GB{C_RESET}"
+                        + ("" if pu.is_macos() else " (cgroup v2, Swap=0)"),
                         "",
                         f"{C_DIM}Rode `make cli`, `make web` ou `make full` para usar agora.{C_RESET}",
                     ],
@@ -833,18 +923,23 @@ def main() -> int:
         built = is_engine_built()
         downloaded = is_model_downloaded(chosen_quant)
         cuda_arch_str = profile["recommended_cuda_arch"]
-        built_badge = f"{C_GREEN}✓ Ja compilado{C_RESET}" if built else f"{C_YELLOW}○ Pendente (CUDA_ARCH={cuda_arch_str}){C_RESET}"
+        eng = engine_name()
+        built_badge = (
+            f"{C_GREEN}✓ Ja compilado{C_RESET}"
+            if built
+            else f"{C_YELLOW}○ Pendente ({'Metal' if cuda_arch_str == 'metal' else f'CUDA_ARCH={cuda_arch_str}'}){C_RESET}"
+        )
         dl_badge = f"{C_GREEN}✓ Ja baixado em models/{chosen_quant}/{C_RESET}" if downloaded else f"{C_YELLOW}○ Pendente de download{C_RESET}"
         sync_status = [
             f"Config salva : {C_BOLD}{chosen_quant}{C_RESET} @ {C_BOLD}{chosen_ctx:,}{C_RESET} ctx | folga {C_BOLD}{chosen_ram_headroom:.0f} GB RAM{C_RESET}",
-            f"ik_llama.cpp : {built_badge}",
+            f"{eng:<12} : {built_badge}",
             f"Modelo {chosen_quant}: {dl_badge}",
         ]
 
         if built and downloaded:
             sync_opts = [
                 ("done", f"Tudo pronto — finalizar agora {C_GREEN}(Nada pendente!){C_RESET}"),
-                ("rebuild", "Recompilar ik_llama.cpp mesmo assim"),
+                ("rebuild", f"Recompilar {eng} mesmo assim"),
             ]
         elif built and not downloaded:
             sync_opts = [
@@ -853,8 +948,8 @@ def main() -> int:
             ]
         else:
             sync_opts = [
-                ("all", f"Compilar ik_llama.cpp + baixar {chosen_quant} agora {C_GREEN}(Rec.){C_RESET}"),
-                ("build_only", "Apenas compilar ik_llama.cpp (baixar modelo depois)"),
+                ("all", f"Compilar {eng} + baixar {chosen_quant} agora {C_GREEN}(Rec.){C_RESET}"),
+                ("build_only", f"Apenas compilar {eng} (baixar modelo depois)"),
                 ("done", "Apenas salvar configuracao e sair"),
             ]
 

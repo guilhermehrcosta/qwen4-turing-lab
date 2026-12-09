@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -29,7 +30,19 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from doctor import CPUInfo, GPUInfo, MemoryInfo, StorageInfo, detect_cpu, detect_gpu, detect_memory, detect_storage  # noqa: E402
+from doctor import (  # noqa: E402
+    QUANT_PROFILES,
+    CPUInfo,
+    GPUInfo,
+    MemoryInfo,
+    StorageInfo,
+    default_metal_ctx,
+    detect_cpu,
+    detect_gpu,
+    detect_memory,
+    detect_storage,
+)
+import platform_utils as pu  # noqa: E402
 
 
 QWEN4_TOTAL_LAYERS = 40
@@ -60,12 +73,14 @@ def find_binary(mode: str, explicit_bin: Optional[str]) -> Tuple[Optional[str], 
     if explicit_bin:
         candidates.append((Path(explicit_bin), "custom"))
 
-    candidates.extend(
-        [
-            (Path("third_party/ik_llama.cpp/build/bin") / target, "ik_llama.cpp"),
-            (Path("third_party/llama.cpp/build/bin") / target, "llama.cpp"),
-        ]
-    )
+    local = [
+        (Path("third_party/ik_llama.cpp/build/bin") / target, "ik_llama.cpp"),
+        (Path("third_party/llama.cpp/build/bin") / target, "llama.cpp"),
+    ]
+    if pu.is_macos():
+        # No Mac o alvo e o llama.cpp mainline com Metal
+        local.reverse()
+    candidates.extend(local)
 
     for path, hint in candidates:
         if path.exists() and os.access(path, os.X_OK):
@@ -110,9 +125,23 @@ DEFAULT_RAM_HEADROOM_GB = 6.0  # Folga obrigatoria de RAM pro SO/tmux/browser
 MOE_CACHE_CPU_SHARE = "0.92"  # Roofline: evita entupir PCIe 3.0 (12 GB/s) mantendo 92% dos misses na DDR4
 
 
-def estimate_kv_cache_gb(ctx_size: int, vram_gb: float) -> float:
+METAL_OS_HEADROOM_GB = 1.0  # Margem no working set Metal p/ WindowServer/apps
+QWEN4_CORE_GB = 2.85  # Atencao DeltaNet/QSA + shared experts + compute buffer (~2.85 GiB medidos)
+
+
+def wants_q8_kv(ctx_size: int, gpu: GPUInfo) -> bool:
+    """KV Q8_0: >= 64k em GPUs CUDA <= 8 GB; >= 32k no Metal ate 24 GB de working set."""
+    if gpu.backend == "metal":
+        return ctx_size >= 32768 and gpu.vram_gb <= 24.0
+    return ctx_size >= 65536 and gpu.vram_gb <= 8.5
+
+
+def estimate_kv_cache_gb(ctx_size: int, vram_gb: float, backend: str = "cuda") -> float:
     """Estima footprint do KV cache do Qwen4 (30x DeltaNet fixo + 10x QSA; >=64k em Q8_0 p/ <=8GB)."""
-    uses_q8 = (ctx_size >= 65536 and vram_gb <= 8.5)
+    if backend == "metal":
+        uses_q8 = ctx_size >= 32768 and vram_gb <= 24.0
+    else:
+        uses_q8 = (ctx_size >= 65536 and vram_gb <= 8.5)
     if uses_q8:
         # Medido real: 64k Q8_0 = 0.92 GiB, 128k Q8_0 = 1.78 GiB, 192k Q8_0 = 2.64 GiB
         return round(0.08 + (ctx_size / 65536.0) * 0.88, 2)
@@ -124,7 +153,8 @@ def compute_auto_moe_cache_mib(
     gpu: GPUInfo, ctx_size: int, n_cpu_moe: int, safe_vram: bool
 ) -> int:
     """Calcula orcamento seguro para ClassLRU MoE Cache usando a VRAM livre que sobra apos contexto + monitor."""
-    if not gpu.detected or n_cpu_moe <= 0:
+    if not gpu.detected or n_cpu_moe <= 0 or gpu.backend != "cuda":
+        # ClassLRU (--moe-cache-mib) e uma feature CUDA do ik_llama.cpp
         return 0
     base_model_gb = 2.85  # Atencao DeltaNet/QSA + shared experts + compute buffer (~2.85 GiB medidos)
     kv_gb = estimate_kv_cache_gb(ctx_size, gpu.vram_gb)
@@ -138,7 +168,7 @@ def compute_auto_moe_cache_mib(
 
 
 def supports_systemd_memory_cap() -> bool:
-    if not shutil.which("systemd-run"):
+    if not pu.is_linux() or not shutil.which("systemd-run"):
         return False
     try:
         proc = subprocess.run(
@@ -152,10 +182,70 @@ def supports_systemd_memory_cap() -> bool:
         return False
 
 
+def quant_backbone_gb(model_path: Path) -> float:
+    """Tamanho do backbone: shard 1 real se existir (o ultimo shard e o Engram), senao tabela do doctor."""
+    try:
+        if model_path.exists() and "-00001-of-" in model_path.name:
+            return round(model_path.stat().st_size / (1024**3), 2)
+    except OSError:
+        pass
+    name = model_path.name
+    for prof in QUANT_PROFILES:
+        if prof["name"].split()[0] in name:
+            return float(prof["backbone_gb"])
+    return 21.5
+
+
+def compute_metal_budget(
+    gpu: GPUInfo, mem: MemoryInfo, safe_vram: bool, backbone_gb: float, ctx_hint: int
+) -> Dict[str, object]:
+    """
+    Apple Silicon: tudo vive na memoria unificada, mas o Metal so pode alocar o working set
+    (~2/3 da RAM). Coloca atencao+shared+o maximo de experts no Metal e manda o resto dos
+    experts para a CPU (--n-cpu-moe), que le os mesmos bytes via mmap sem copiar.
+    """
+    ctx_size = ctx_hint if ctx_hint > 0 else default_metal_ctx(mem.ram_total_gb)
+    headroom = METAL_OS_HEADROOM_GB + (0.5 if safe_vram else 0.0)
+    # O que o Metal pode usar sem brigar com o macOS (working set e RAM fisica menos ~3 GB)
+    usable = round(max(0.0, min(gpu.vram_gb, mem.ram_total_gb - 3.0) - headroom), 2)
+    kv_gb = estimate_kv_cache_gb(ctx_size, gpu.vram_gb, "metal")
+    experts_gb = max(0.1, backbone_gb - QWEN4_CORE_GB)
+    room = usable - QWEN4_CORE_GB - kv_gb
+
+    if room >= experts_gb:
+        n_cpu_moe = 0
+        profile = f"Apple Silicon: backbone inteiro no Metal (~{usable:.1f} GB uteis); Engram no SSD"
+    elif room <= 0.3:
+        n_cpu_moe = QWEN4_TOTAL_LAYERS
+        profile = f"Apple Silicon apertado: atencao+shared no Metal, todos os experts na CPU; Engram no SSD"
+    else:
+        n_cpu_moe = min(QWEN4_TOTAL_LAYERS, math.ceil(QWEN4_TOTAL_LAYERS * (1.0 - room / experts_gb)))
+        profile = (
+            f"Apple Silicon: atencao+shared+{QWEN4_TOTAL_LAYERS - n_cpu_moe} camadas de experts no Metal, "
+            f"{n_cpu_moe} na CPU; Engram no SSD"
+        )
+    if backbone_gb > mem.ram_total_gb - 3.0:
+        profile += " | backbone > RAM: experts paginados do SSD (lento)"
+
+    return {
+        "ngl": 99,
+        "n_cpu_moe": n_cpu_moe,
+        "ctx_size": ctx_size,
+        "usable_vram_gb": usable,
+        "profile": profile,
+    }
+
+
 def compute_safe_budget(
-    gpu: GPUInfo, mem: MemoryInfo, safe_vram: bool
+    gpu: GPUInfo,
+    mem: MemoryInfo,
+    safe_vram: bool,
+    backbone_gb: float = 21.5,
+    ctx_hint: int = 0,
 ) -> Dict[str, object]:
     """Calcula distribuicao segura usando VRAM LIVRE real (preservando saida de video)."""
+    if gpu.backend == "metal":
+        return compute_metal_budget(gpu, mem, safe_vram, backbone_gb, ctx_hint)
     if not gpu.detected or gpu.vram_free_gb < 2.5:
         return {
             "ngl": 0,
@@ -227,7 +317,7 @@ def check_guardrails(
     errors: List[str] = []
 
     # 1. Bloqueia -rtr em modo hibrido CUDA com K-quant (armadilha conhecida do ik_llama.cpp)
-    if gpu.detected and "-rtr" in extra_args:
+    if gpu.backend == "cuda" and "-rtr" in extra_args:
         msg = (
             "Flag '-rtr' detectada com GPU ativa: no ik_llama.cpp, '-rtr' em K-quants "
             "pode desativar aceleracao CUDA nas camadas repacked e derrubar o prefill. "
@@ -245,22 +335,42 @@ def check_guardrails(
             "por token ficara muito lento. Prefira NVMe ou SSD SATA."
         )
 
+    # 2b. macOS: nao existe cgroup/choom — sem teto rigido de RAM
+    if pu.is_macos():
+        warnings.append(
+            "macOS nao tem cgroup v2/choom: nao ha teto rigido de RAM para o llama-server. "
+            "Feche apps pesados (navegador, IDEs, Docker) e acompanhe a 'Pressao de memoria' no Monitor de Atividade."
+        )
+
     # 3. Contexto alto demais para GPU de 6 GB + aviso se desktop/apps ja ocupam muita VRAM
-    if gpu.detected and gpu.vram_used_gb >= 1.2 and gpu.vram_gb <= 8.0:
+    if gpu.backend == "cuda" and gpu.vram_used_gb >= 1.2 and gpu.vram_gb <= 8.0:
         warnings.append(
             f"Desktop/apps ja estao consumindo {gpu.vram_used_gb:.2f} GB de VRAM "
             f"(restam {gpu.vram_free_gb:.2f} GB livres). Se notar engasgos no monitor, "
             "feche abas/apps com aceleracao GPU ou use --safe-vram."
         )
 
-    if gpu.detected and gpu.vram_free_gb <= 5.5 and ctx_size > 131072:
+    if gpu.backend == "cuda" and gpu.vram_free_gb <= 5.5 and ctx_size > 131072:
         warnings.append(
             f"Contexto ({ctx_size}) esta acima de 128k para {gpu.vram_free_gb:.1f} GB de VRAM livre; "
             "pode deixar menos de 500 MiB livres pro monitor/browser. Prefira --ctx 65536 ou 131072."
         )
 
     # 4. Verifica tamanho do arquivo de modelo vs RAM disponivel (quando arquivo existe)
-    if model_path.exists():
+    if model_path.exists() and gpu.unified_memory:
+        size_gb = model_path.stat().st_size / (1024**3)
+        if size_gb > mem.ram_total_gb - 3.0:
+            warnings.append(
+                f"O backbone '{model_path.name}' tem {size_gb:.1f} GB, mais que a RAM util do Mac "
+                f"(~{mem.ram_total_gb - 3.0:.1f} GB): parte dos experts sera lida do SSD a cada token (decode lento, "
+                "pressao de memoria alta). Prefira um quant menor ou contexto curto."
+            )
+        elif size_gb > mem.ram_available_gb:
+            warnings.append(
+                f"O backbone tem {size_gb:.1f} GB e so ha {mem.ram_available_gb:.1f} GB livres agora: "
+                "feche apps pesados antes de subir para evitar swap."
+            )
+    elif model_path.exists():
         size_gb = model_path.stat().st_size / (1024**3)
         headroom = mem.ram_available_gb + max(0.0, gpu.vram_gb - 1.2)
         if size_gb > headroom:
@@ -333,6 +443,10 @@ def build_command(
             "--flash-attn",
             "--load-mode",
             "--lazy-mode",
+            "-ctk",
+            "-ctv",
+            "--jinja",
+            "--reasoning",
             "--host",
             "--port",
         }
@@ -358,7 +472,8 @@ def build_command(
 
     cmd.extend(["-ngl", str(ngl)])
     explanations.append(
-        (f"-ngl {ngl}", "Mantem camadas de atencao (Gated DeltaNet + QSA), normas e shared experts na GPU.")
+        (f"-ngl {ngl}", "Mantem camadas de atencao (Gated DeltaNet + QSA), normas e shared experts na GPU"
+         + (" (Metal)." if gpu.backend == "metal" else "."))
     )
 
     # Guardrail #1: Engram NUNCA vai para a VRAM em placas consumer (< 48 GB)
@@ -378,6 +493,11 @@ def build_command(
             explanations.append(
                 ("--load-mode mmap", "Mapeia o Engram direto do NVMe/SSD sem copiar 11.5 GB inteiros para a RAM.")
             )
+            if has_flag("--lazy-mode"):
+                cmd.extend(["--lazy-mode", "on"])
+                explanations.append(
+                    ("--lazy-mode on", "GUARDRAIL RAM: le as linhas do Engram sob demanda do SSD (llama.cpp mainline, guia Unsloth).")
+                )
         if has_flag("-dexp"):
             cmd.append("-dexp")
             explanations.append(
@@ -389,7 +509,9 @@ def build_command(
         if has_flag("--n-cpu-moe"):
             cmd.extend(["--n-cpu-moe", str(n_cpu_moe)])
             explanations.append(
-                (f"--n-cpu-moe {n_cpu_moe}", f"Mantem experts MoE de {n_cpu_moe}/{QWEN4_TOTAL_LAYERS} camadas na RAM para caber nos {gpu.vram_gb:.0f} GB de VRAM.")
+                (f"--n-cpu-moe {n_cpu_moe}", f"Mantem experts MoE de {n_cpu_moe}/{QWEN4_TOTAL_LAYERS} camadas "
+                 + (f"na CPU para caber nos {gpu.vram_gb:.0f} GB de working set Metal." if gpu.backend == "metal"
+                    else f"na RAM para caber nos {gpu.vram_gb:.0f} GB de VRAM."))
             )
         elif has_flag("-ncmoe"):
             cmd.extend(["-ncmoe", str(n_cpu_moe)])
@@ -409,7 +531,10 @@ def build_command(
 
     cmd.extend(["-t", str(threads)])
     explanations.append(
-        (f"-t {threads}", f"Usa os {threads} nucleos fisicos da CPU para calcular os experts offloaded sem thrashing de SMT.")
+        (f"-t {threads}", f"Usa os {threads} nucleos "
+         + ("de performance do Apple Silicon" if gpu.backend == "metal" else "fisicos da CPU")
+         + (" para calcular os experts offloaded sem thrashing." if gpu.backend == "metal"
+            else " para calcular os experts offloaded sem thrashing de SMT."))
     )
 
     # Flash Attention + KV Cache Q8_0 automatico para contextos longos (>= 64k) em GPUs <= 8 GB
@@ -420,7 +545,7 @@ def build_command(
                 ("-fa on", "Ativa Flash Attention nas camadas QSA para economizar VRAM no contexto.")
             )
         already_kv = any(f in extra_args for f in ("-ctk", "--cache-type-k", "-ctv", "--cache-type-v"))
-        if (not already_kv) and ctx_size >= 65536 and gpu.vram_gb <= 8.5:
+        if (not already_kv) and wants_q8_kv(ctx_size, gpu):
             if has_flag("-ctk") and has_flag("-ctv"):
                 cmd.extend(["-ctk", "q8_0", "-ctv", "q8_0"])
                 explanations.append(
@@ -495,7 +620,9 @@ def main() -> int:
     ):
         from setup_wizard import ask_choice, build_ctx_options  # noqa: E402
         print("\n[Configuracao inicial rapida] Qual contexto padrao voce quer salvar?")
-        ctx_opts, rec_idx = build_ctx_options(gpu.vram_free_gb, gpu.detected)
+        ctx_opts, rec_idx = build_ctx_options(
+            gpu.vram_free_gb, gpu.detected, backend=gpu.backend, ram_total_gb=mem.ram_total_gb
+        )
         chosen_ctx = int(ask_choice("Contexto padrao", ctx_opts, default_idx=rec_idx))
         saved_profile["recommended_ctx"] = chosen_ctx
         saved_profile["configured_by_user"] = True
@@ -511,13 +638,21 @@ def main() -> int:
     elif detected_engine != "unknown":
         engine_kind = detected_engine
     else:
-        engine_kind = "ik_llama.cpp"
+        engine_kind = "llama.cpp" if gpu.backend == "metal" else "ik_llama.cpp"
 
-    budget = compute_safe_budget(gpu, mem, args.safe_vram)
+    if args.model:
+        model_path = Path(args.model)
+    else:
+        q = str(saved_profile.get("recommended_quant", "UD-IQ4_XS") or "UD-IQ4_XS")
+        model_path = Path(f"models/{q}/Qwen4-35B-A3B-{q}-00001-of-00002.gguf")
+    backbone_gb = quant_backbone_gb(model_path)
+
+    saved_ctx = int(saved_profile.get("recommended_ctx", 0) or 0)
+    requested_ctx = args.ctx if args.ctx > 0 else saved_ctx
+    budget = compute_safe_budget(gpu, mem, args.safe_vram, backbone_gb=backbone_gb, ctx_hint=requested_ctx)
     ngl = int(budget["ngl"])
     n_cpu_moe = args.ncmoe if args.ncmoe >= 0 else int(budget["n_cpu_moe"])
-    saved_ctx = int(saved_profile.get("recommended_ctx", 0) or 0)
-    ctx_size = args.ctx if args.ctx > 0 else (saved_ctx if saved_ctx > 0 else int(budget["ctx_size"]))
+    ctx_size = requested_ctx if requested_ctx > 0 else int(budget["ctx_size"])
     ram_headroom = (
         args.ram_headroom
         if args.ram_headroom >= 0
@@ -525,11 +660,6 @@ def main() -> int:
     )
     threads = args.threads if args.threads > 0 else max(1, cpu.physical_cores)
     extra_list = shlex.split(args.extra_args) if args.extra_args.strip() else []
-    if args.model:
-        model_path = Path(args.model)
-    else:
-        q = str(saved_profile.get("recommended_quant", "UD-IQ4_XS") or "UD-IQ4_XS")
-        model_path = Path(f"models/{q}/Qwen4-35B-A3B-{q}-00001-of-00002.gguf")
 
     warnings, errors = check_guardrails(
         gpu, mem, storage, model_path, ctx_size, extra_list, args.allow_unsafe
@@ -578,10 +708,16 @@ def main() -> int:
     print("=" * 76)
     print(f"  Perfil HW  : {budget['profile']}")
     print(f"  Engine     : {engine_kind} ({'binario detectado' if binary else 'simulacao / ainda nao compilado'})")
-    print(
-        f"  GPU / VRAM : {gpu.name} | {gpu.vram_free_gb:.2f}/{gpu.vram_gb:.2f} GB livres "
-        f"(orcamento util: ~{budget['usable_vram_gb']} GB | reserva p/ monitor: ~{DISPLAY_HEADROOM_GB:.2f} GB)"
-    )
+    if gpu.backend == "metal":
+        print(
+            f"  GPU / Mem  : {gpu.name} | working set Metal ~{gpu.vram_gb:.1f} GB de {mem.ram_total_gb:.0f} GB "
+            f"(orcamento util: ~{budget['usable_vram_gb']} GB | backbone: ~{backbone_gb:.1f} GB)"
+        )
+    else:
+        print(
+            f"  GPU / VRAM : {gpu.name} | {gpu.vram_free_gb:.2f}/{gpu.vram_gb:.2f} GB livres "
+            f"(orcamento util: ~{budget['usable_vram_gb']} GB | reserva p/ monitor: ~{DISPLAY_HEADROOM_GB:.2f} GB)"
+        )
     print(f"  RAM / Disk : {mem.ram_available_gb:.1f} GB RAM livres | {storage.storage_class}")
 
     if warnings:
@@ -599,7 +735,7 @@ def main() -> int:
     # 1) choom -n +900: se OOM atuar, mata apenas o LLM
     # 2) systemd-run cgroup v2 MemoryHigh/MemoryMax: teto fisico de RAM deixando --ram-headroom livre!
     exec_cmd = cmd
-    if shutil.which("choom"):
+    if pu.is_linux() and shutil.which("choom"):
         exec_cmd = ["choom", "-n", "+900", "--"] + exec_cmd
         explanations.insert(
             0,
@@ -652,19 +788,20 @@ def main() -> int:
 
     if args.open_browser and args.mode == "server":
         url = f"http://{args.host}:{effective_port}"
-        if (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("xdg-open"):
+        opener_cmd = pu.browser_open_cmd()
+        if opener_cmd:
             # Dispara helper leve em sessao separada que espera /health na porta real e abre o browser
             wait_open = (
                 "import time, urllib.request, subprocess; "
                 "op = urllib.request.build_opener(urllib.request.ProxyHandler({})); "
                 f"url = {url!r}; "
                 "ok = False\n"
-                "for _ in range(90):\n"
+                "for _ in range(600):\n"
                 "  try:\n"
                 "    r = op.open(url + '/health', timeout=1)\n"
                 "    if r.status == 200: ok = True; break\n"
                 "  except Exception: time.sleep(0.5)\n"
-                "if ok: subprocess.Popen(['xdg-open', url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                f"if ok: subprocess.Popen({opener_cmd!r} + [url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             )
             subprocess.Popen(
                 [sys.executable, "-c", wait_open],
