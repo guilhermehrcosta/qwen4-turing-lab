@@ -1,6 +1,8 @@
 PYTHON ?= python3
 QUANT ?=
 MODEL ?=
+REPO ?=
+FILE ?=
 CTX ?= 0
 PORT ?= 0
 LABEL ?= baseline-ik-llama
@@ -33,6 +35,8 @@ help:
 	@echo "  make estimate          Tabela de quantizacoes (VRAM/RAM/NVMe vs qualidade)"
 	@echo "  make dry               Opcional: mostra as flags geradas sem subir nada"
 	@echo "  make download          Baixa o quant configurado (ou QUANT=UD-IQ2_XXS)"
+	@echo "  make download REPO=<org/repo> FILE=<arquivo.gguf>  Baixa qualquer GGUF do Hugging Face"
+	@echo "                         (depois: make cli MODEL=models/<repo>/<arquivo.gguf>)"
 	@echo "  make bench             Benchmark protegido (cgroup + -dple -dexp + choom)"
 	@echo "  make quality           Suite de 8 prompts de qualidade contra o servidor local"
 	@echo "  make roofline          Compila e roda o micro-benchmark CUDA/DDR4/NVMe (Fase 2 PoC, so Linux+NVIDIA)"
@@ -65,19 +69,28 @@ dry:
 	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --dry-run
 
 download:
-	@if [ "$(FORCE)" != "1" ] && [ ! -f "$(PROFILE_FILE)" ]; then \
-		echo "[BLOQUEADO] Rode 'make setup' ou 'make doctor' antes de baixar 30 GB."; \
-		echo "            (Ou force com: make download FORCE=1 QUANT=UD-IQ4_XS)"; \
-		exit 1; \
+	@if [ -n "$(REPO)" ]; then \
+		test -x .venv/bin/hf || { echo "[ERRO] Rode 'make setup' primeiro para criar .venv com hf CLI."; exit 1; }; \
+		if [ -z "$(FILE)" ]; then echo "[ERRO] Informe FILE=<arquivo.gguf> (ex.: FILE=Qwen3.5-9B-Q4_K_M.gguf)"; exit 1; fi; \
+		DEST="models/$$(basename "$(REPO)")"; \
+		echo "[INFO] Baixando $(REPO) ($(FILE)) em $$DEST/..."; \
+		.venv/bin/hf download "$(REPO)" --include "$(FILE)" --local-dir "$$DEST" || exit 1; \
+		echo "[OK] Rode: make cli MODEL=$$DEST/$(FILE)"; \
+	else \
+		if [ "$(FORCE)" != "1" ] && [ ! -f "$(PROFILE_FILE)" ]; then \
+			echo "[BLOQUEADO] Rode 'make setup' ou 'make doctor' antes de baixar 30 GB."; \
+			echo "            (Ou force com: make download FORCE=1 QUANT=UD-IQ4_XS)"; \
+			exit 1; \
+		fi; \
+		test -x .venv/bin/hf || { echo "[ERRO] Rode 'make setup' primeiro para criar .venv com hf CLI."; exit 1; }; \
+		Q="$(QUANT)"; \
+		if [ -z "$$Q" ] && [ -f "$(PROFILE_FILE)" ]; then \
+			Q=$$($(PYTHON) -c "import json; print(json.load(open('$(PROFILE_FILE)')).get('recommended_quant', 'UD-IQ4_XS'))"); \
+		fi; \
+		Q=$${Q:-UD-IQ4_XS}; \
+		echo "[INFO] Baixando unsloth/Qwen4-35B-A3B-GGUF ($$Q + Engram) em models/..."; \
+		.venv/bin/hf download unsloth/Qwen4-35B-A3B-GGUF --include "$$Q/*" --local-dir models/; \
 	fi
-	@test -x .venv/bin/hf || { echo "[ERRO] Rode 'make setup' primeiro para criar .venv com hf CLI."; exit 1; }
-	@Q="$(QUANT)"; \
-	if [ -z "$$Q" ] && [ -f "$(PROFILE_FILE)" ]; then \
-		Q=$$($(PYTHON) -c "import json; print(json.load(open('$(PROFILE_FILE)')).get('recommended_quant', 'UD-IQ4_XS'))"); \
-	fi; \
-	Q=$${Q:-UD-IQ4_XS}; \
-	echo "[INFO] Baixando unsloth/Qwen4-35B-A3B-GGUF ($$Q + Engram) em models/..."; \
-	.venv/bin/hf download unsloth/Qwen4-35B-A3B-GGUF --include "$$Q/*" --local-dir models/
 
 server:
 	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)"
@@ -145,7 +158,7 @@ roofline:
 privacy-check:
 	@echo "[INFO] Verificando possiveis paths pessoais ou chaves em arquivos rastreados..."
 	@! grep -rnE '(/home/[a-zA-Z0-9._-]+|/Users/[a-zA-Z0-9._-]+|hf_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY)' \
-		README.md Makefile .env.example docs/ scripts/ eval/ engine/ patches/ --exclude=roofline_bench
+		README.md Makefile .env.example docs/ scripts/ eval/ engine/ patches/ --exclude=roofline_bench --exclude-dir=__pycache__
 	@echo "[OK] Nenhum path pessoal ou segredo encontrado!"
 
 clean:

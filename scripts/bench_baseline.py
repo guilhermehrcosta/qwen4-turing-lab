@@ -234,11 +234,15 @@ def main() -> int:
         "-p",
         bench_prompt,
     ]
-    if "-ot" in help_text:
+    # Flags de Engram/MoE so fazem sentido no Qwen4; outros GGUFs rodam em modo generico
+    qwen4 = "qwen4" in model_path.name.lower()
+    if not qwen4:
+        has_dple = False
+    if qwen4 and "-ot" in help_text:
         cmd.extend(["-ot", "per_layer_token_embd=CPU"])
     if has_dple:
         cmd.append("-dple")
-    elif "--load-mode" in help_text:
+    elif qwen4 and "--load-mode" in help_text:
         # llama.cpp mainline (guia Unsloth Qwen4): Engram lido sob demanda do SSD
         cmd.extend(["--load-mode", "mmap"])
         if "--lazy-mode" in help_text:
@@ -248,9 +252,9 @@ def main() -> int:
         cmd.append("-no-cnv")
     elif "--single-turn" in help_text:
         cmd.append("--single-turn")
-    if "-dexp" in help_text:
+    if qwen4 and "-dexp" in help_text:
         cmd.append("-dexp")
-    if args.ncmoe > 0:
+    if qwen4 and args.ncmoe > 0:
         if "--n-cpu-moe" in help_text:
             cmd.extend(["--n-cpu-moe", str(args.ncmoe)])
         elif "-ncmoe" in help_text:

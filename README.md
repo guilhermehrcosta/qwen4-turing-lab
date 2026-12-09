@@ -213,9 +213,20 @@ What changes under the hood ([scripts/platform_utils.py](scripts/platform_utils.
 
 | Unified memory | Quant | Notes |
 | :--- | :--- | :--- |
-| **16 GB** | `UD-IQ2_XXS` | Tight: backbone (~13.8 GB) exceeds usable RAM, so some experts are paged from the SSD every token. Expect single-digit to low-teens tok/s, visible quality loss on code/JSON, and high memory pressure — close heavy apps and keep context at 8K. |
+| **16 GB** | `UD-IQ2_XXS` | Tight: backbone (~13.8 GB) exceeds usable RAM, so some experts are paged from the SSD every token. Expect single-digit to low-teens tok/s, visible quality loss on code/JSON, and high memory pressure — close heavy apps and keep context at 8K. **Measured on an M1 16 GB with `UD-IQ4_XS` (19.1 GB backbone): ~3.3–4.0 tok/s decode, ~4–5 tok/s prefill** — it runs, but IQ4 is too big for daily use here. |
 | **24 GB** | `UD-IQ3_XXS` | Usable; 16K context. |
 | **32 GB+** | `UD-IQ4_XS` / `UD-Q4_K_XL` | Comfortable; 32K context with Q8_0 KV cache. |
+
+### Running other GGUF models (e.g. a 9B that fits a 16 GB Mac)
+
+Any GGUF works with the same launcher. When the file name doesn't contain `qwen4`, the scripts switch to a **generic mode**: no Engram/MoE flags (`-ot per_layer_token_embd=CPU`, `-dple`, `--load-mode/--lazy-mode`, `--n-cpu-moe`, ClassLRU), memory budget from the real file size, and `-ngl 99` when it fits.
+
+```bash
+make download REPO=unsloth/Qwen3.5-9B-GGUF FILE=Qwen3.5-9B-Q4_K_M.gguf
+make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
+```
+
+`make dry MODEL=...` shows whether the model fits entirely on the GPU; for models that don't, pass `--ngl` to `scripts/run_safe.py` or pick a smaller quant.
 
 > Tip: on 16–24 GB Macs you can let the GPU use more of the unified memory with `sudo sysctl iogpu.wired_limit_mb=<MB>` (resets on reboot). `make doctor` picks the new limit up automatically. Leave at least ~4 GB for macOS.
 
@@ -231,6 +242,7 @@ What changes under the hood ([scripts/platform_utils.py](scripts/platform_utils.
 | `make web` | Starts the guardrail-protected server (auto-avoiding busy ports) and opens the Web UI. |
 | `make full` | Launches both the browser Web UI and the terminal TUI against the same local server. |
 | `make server` | Runs only the OpenAI-compatible local API (`127.0.0.1:8080`) in the foreground. |
+| `make download` | Downloads the configured Qwen4 quant, or any GGUF with `REPO=<org/repo> FILE=<file.gguf>`. |
 | `make doctor` / `make estimate` | Non-interactive hardware diagnostics and quantization feasibility table. |
 | `make dry` | Prints the exact safe command and explains every flag without launching anything. |
 | `make bench` | Runs the cgroup-protected reproducible benchmark (`prefill`, `decode`, VRAM, RAM). |

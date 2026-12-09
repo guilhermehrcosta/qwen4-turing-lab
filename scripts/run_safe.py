@@ -182,13 +182,20 @@ def supports_systemd_memory_cap() -> bool:
         return False
 
 
+def is_qwen4_model(model_path: Path) -> bool:
+    """True para o Qwen4-35B-A3B (MoE + Engram). Outros GGUFs rodam em modo generico."""
+    return "qwen4" in model_path.name.lower()
+
+
 def quant_backbone_gb(model_path: Path) -> float:
-    """Tamanho do backbone: shard 1 real se existir (o ultimo shard e o Engram), senao tabela do doctor."""
+    """Tamanho do backbone: arquivo real se existir (no Qwen4 o shard 1; o ultimo e o Engram), senao tabela do doctor."""
     try:
-        if model_path.exists() and "-00001-of-" in model_path.name:
+        if model_path.exists() and ("-00001-of-" in model_path.name or not is_qwen4_model(model_path)):
             return round(model_path.stat().st_size / (1024**3), 2)
     except OSError:
         pass
+    if not is_qwen4_model(model_path):
+        return 0.0  # desconhecido (arquivo ainda nao baixado)
     name = model_path.name
     for prof in QUANT_PROFILES:
         if prof["name"].split()[0] in name:
@@ -236,14 +243,53 @@ def compute_metal_budget(
     }
 
 
+def compute_generic_budget(
+    gpu: GPUInfo, mem: MemoryInfo, safe_vram: bool, model_gb: float, ctx_hint: int
+) -> Dict[str, object]:
+    """
+    Modelo denso/qualquer GGUF que nao e o Qwen4: sem experts nem Engram para mover.
+    Tudo na GPU (-ngl 99) quando cabe; senao avisa e sugere --ngl menor.
+    """
+    if gpu.backend == "metal":
+        ctx_size = ctx_hint if ctx_hint > 0 else min(32768, default_metal_ctx(mem.ram_total_gb) * 2)
+        usable = round(max(0.0, min(gpu.vram_gb, mem.ram_total_gb - 3.0) - METAL_OS_HEADROOM_GB), 2)
+    elif gpu.detected:
+        ctx_size = ctx_hint if ctx_hint > 0 else 16384
+        usable = round(max(0.0, gpu.vram_free_gb - DISPLAY_HEADROOM_GB - (0.45 if safe_vram else 0.0)), 2)
+    else:
+        return {
+            "ngl": 0,
+            "n_cpu_moe": 0,
+            "ctx_size": ctx_hint if ctx_hint > 0 else 8192,
+            "usable_vram_gb": 0.0,
+            "profile": "Modelo generico em CPU-only",
+        }
+    if model_gb <= 0:
+        fits = "tamanho desconhecido (baixe o arquivo para o calculo exato)"
+    elif model_gb + 1.0 <= usable:
+        fits = f"cabe inteiro na GPU ({model_gb:.1f} GB de ~{usable:.1f} GB uteis)"
+    else:
+        fits = f"NAO cabe inteiro na GPU ({model_gb:.1f} GB vs ~{usable:.1f} GB uteis) — use --ngl menor ou um quant menor"
+    return {
+        "ngl": 99,
+        "n_cpu_moe": 0,
+        "ctx_size": ctx_size,
+        "usable_vram_gb": usable,
+        "profile": f"Modelo generico (sem MoE/Engram do Qwen4): {fits}",
+    }
+
+
 def compute_safe_budget(
     gpu: GPUInfo,
     mem: MemoryInfo,
     safe_vram: bool,
     backbone_gb: float = 21.5,
     ctx_hint: int = 0,
+    qwen4: bool = True,
 ) -> Dict[str, object]:
     """Calcula distribuicao segura usando VRAM LIVRE real (preservando saida de video)."""
+    if not qwen4:
+        return compute_generic_budget(gpu, mem, safe_vram, backbone_gb, ctx_hint)
     if gpu.backend == "metal":
         return compute_metal_budget(gpu, mem, safe_vram, backbone_gb, ctx_hint)
     if not gpu.detected or gpu.vram_free_gb < 2.5:
@@ -399,6 +445,7 @@ def build_command(
     threads: int,
     moe_cache_mib: int,
     extra_args: List[str],
+    qwen4: bool = True,
 ) -> Tuple[List[str], List[Tuple[str, str]]]:
     """Monta comando seguro + lista explicativa (flag, motivo)."""
     # Quando o binario ainda nao existe (dry-run), usa conjunto padrao do engine alvo
@@ -456,7 +503,8 @@ def build_command(
 
     cmd.extend(["-m", str(model_path)])
     explanations.append(
-        ("-m <modelo.gguf>", "Shard principal do Qwen4-35B-A3B (o 2o shard Engram e carregado automaticamente na mesma pasta).")
+        ("-m <modelo.gguf>", "Shard principal do Qwen4-35B-A3B (o 2o shard Engram e carregado automaticamente na mesma pasta)."
+         if qwen4 else f"Modelo GGUF generico: {model_path.name}.")
     )
 
     if mode == "server":
@@ -476,8 +524,8 @@ def build_command(
          + (" (Metal)." if gpu.backend == "metal" else "."))
     )
 
-    # Guardrail #1: Engram NUNCA vai para a VRAM em placas consumer (< 48 GB)
-    if not gpu.detected or gpu.vram_gb < 48.0:
+    # Guardrail #1: Engram NUNCA vai para a VRAM em placas consumer (< 48 GB) — so existe no Qwen4
+    if qwen4 and (not gpu.detected or gpu.vram_gb < 48.0):
         if has_flag("-ot"):
             cmd.extend(["-ot", "per_layer_token_embd=CPU"])
             explanations.append(
@@ -505,7 +553,7 @@ def build_command(
             )
 
     # Guardrail #2: Offload dos experts MoE para a RAM conforme budget de VRAM
-    if n_cpu_moe > 0 and gpu.detected and ngl > 0:
+    if qwen4 and n_cpu_moe > 0 and gpu.detected and ngl > 0:
         if has_flag("--n-cpu-moe"):
             cmd.extend(["--n-cpu-moe", str(n_cpu_moe)])
             explanations.append(
@@ -554,7 +602,7 @@ def build_command(
 
     # Descoberta Roofline: ClassLRU MoE VRAM Cache + cpu-share 0.92 (+70% a +80% no decode sem entupir PCIe 3.0!)
     already_cache = any(f == "--moe-cache-mib" for f in extra_args)
-    if (not already_cache) and moe_cache_mib > 0 and has_flag("--moe-cache-mib"):
+    if qwen4 and (not already_cache) and moe_cache_mib > 0 and has_flag("--moe-cache-mib"):
         cmd.extend(["--moe-cache-mib", str(moe_cache_mib)])
         if has_flag("--moe-cache-policy"):
             cmd.extend(["--moe-cache-policy", "classlru"])
@@ -587,6 +635,7 @@ def main() -> int:
     parser.add_argument("--open-browser", action="store_true", help="Abre a interface Web na porta real assim que o servidor subir")
     parser.add_argument("--ctx", type=int, default=0, help="Sobrescreve contexto salvo no perfil")
     parser.add_argument("--ncmoe", type=int, default=-1, help="Sobrescreve camadas MoE na CPU")
+    parser.add_argument("--ngl", type=int, default=-1, help="Sobrescreve camadas na GPU (-ngl); util em modelos genericos grandes")
     parser.add_argument("--threads", type=int, default=0, help="Sobrescreve threads CPU (padrao: nucleos fisicos)")
     parser.add_argument("--safe-vram", action="store_true", help="Modo ultra-conservador de VRAM (evita OOM em uso paralelo)")
     parser.add_argument("--moe-cache-mib", type=int, default=-1, help="-1 = automatico (usa VRAM sobrando apos ctx+monitor); 0 = desativado")
@@ -646,11 +695,14 @@ def main() -> int:
         q = str(saved_profile.get("recommended_quant", "UD-IQ4_XS") or "UD-IQ4_XS")
         model_path = Path(f"models/{q}/Qwen4-35B-A3B-{q}-00001-of-00002.gguf")
     backbone_gb = quant_backbone_gb(model_path)
+    qwen4 = is_qwen4_model(model_path)
 
     saved_ctx = int(saved_profile.get("recommended_ctx", 0) or 0)
     requested_ctx = args.ctx if args.ctx > 0 else saved_ctx
-    budget = compute_safe_budget(gpu, mem, args.safe_vram, backbone_gb=backbone_gb, ctx_hint=requested_ctx)
-    ngl = int(budget["ngl"])
+    budget = compute_safe_budget(
+        gpu, mem, args.safe_vram, backbone_gb=backbone_gb, ctx_hint=requested_ctx, qwen4=qwen4
+    )
+    ngl = args.ngl if args.ngl >= 0 else int(budget["ngl"])
     n_cpu_moe = args.ncmoe if args.ncmoe >= 0 else int(budget["n_cpu_moe"])
     ctx_size = requested_ctx if requested_ctx > 0 else int(budget["ctx_size"])
     ram_headroom = (
@@ -701,6 +753,7 @@ def main() -> int:
         threads=threads,
         moe_cache_mib=moe_cache_mib,
         extra_args=extra_list,
+        qwen4=qwen4,
     )
 
     print("=" * 76)
@@ -711,7 +764,8 @@ def main() -> int:
     if gpu.backend == "metal":
         print(
             f"  GPU / Mem  : {gpu.name} | working set Metal ~{gpu.vram_gb:.1f} GB de {mem.ram_total_gb:.0f} GB "
-            f"(orcamento util: ~{budget['usable_vram_gb']} GB | backbone: ~{backbone_gb:.1f} GB)"
+            f"(orcamento util: ~{budget['usable_vram_gb']} GB | modelo: "
+            f"{f'~{backbone_gb:.1f} GB' if backbone_gb > 0 else 'nao baixado'})"
         )
     else:
         print(
