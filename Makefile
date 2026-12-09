@@ -10,9 +10,11 @@ API_URL ?= http://127.0.0.1:8080/v1/chat/completions
 NGL ?= 99
 NCMOE ?= 40
 FORCE ?= 0
+NAME ?=
+YES ?= 0
 PROFILE_FILE := results/.hardware_profile.json
 
-.PHONY: help setup install config download doctor doctor-json estimate dry server cli chat web full bench bench-baseline quality quality-check roofline compare privacy-check clean
+.PHONY: help setup install config download doctor doctor-json estimate dry server cli chat web full bench bench-baseline quality quality-check roofline compare privacy-check clean list-models clean-models
 
 help:
 	@echo ""
@@ -43,6 +45,9 @@ help:
 	@echo "  make compare           Compara JSONs de benchmark em results/ lado a lado"
 	@echo "  make privacy-check     Garante zero paths pessoais ou segredos antes do git push"
 	@echo "  make clean             Remove caches temporarios Python"
+	@echo "  make list-models       Lista os modelos baixados em models/ e o espaco que ocupam"
+	@echo "  make clean-models      Apaga TODOS os modelos de models/ (pede confirmacao; YES=1 pula)"
+	@echo "  make clean-models NAME=UD-IQ4_XS  Apaga so uma pasta de models/"
 	@echo ""
 	@echo "  Plataformas: Linux (CUDA/CPU, ik_llama.cpp) e macOS Apple Silicon (Metal, llama.cpp)."
 	@echo "  O setup detecta o sistema e escolhe engine/flags automaticamente."
@@ -163,3 +168,33 @@ privacy-check:
 
 clean:
 	@rm -rf scripts/__pycache__
+
+list-models:
+	@if [ -z "$$(find models -mindepth 1 -maxdepth 1 -type d ! -name .cache)" ]; then \
+		echo "[INFO] Nenhum modelo em models/."; \
+	else \
+		find models -mindepth 1 -maxdepth 1 -type d ! -name .cache -exec du -sh {} +; \
+	fi
+
+clean-models:
+	@if [ -n "$(NAME)" ]; then \
+		case "$(NAME)" in */*|.|..|.gitkeep) echo "[ERRO] NAME deve ser so o nome de uma pasta em models/ (veja: make list-models)"; exit 1;; esac; \
+		[ -e "models/$(NAME)" ] || { echo "[ERRO] models/$(NAME) nao existe. Veja: make list-models"; exit 1; }; \
+		echo "[INFO] Sera apagado (sem lixeira, nao da para desfazer):"; \
+		du -sh "models/$(NAME)"; \
+	else \
+		[ -n "$$(find models -mindepth 1 -maxdepth 1 ! -name .gitkeep)" ] || { echo "[INFO] Nenhum modelo em models/."; exit 0; }; \
+		echo "[INFO] Sera apagado TUDO em models/ (sem lixeira, nao da para desfazer):"; \
+		find models -mindepth 1 -maxdepth 1 ! -name .gitkeep -exec du -sh {} +; \
+	fi; \
+	if [ "$(YES)" != "1" ]; then \
+		printf "Confirmar? [s/N] "; read -r ans; \
+		case "$$ans" in s|S|sim|SIM|y|Y) ;; *) echo "[CANCELADO] Nada foi apagado."; exit 0;; esac; \
+	fi; \
+	if [ -n "$(NAME)" ]; then \
+		rm -rf -- "models/$(NAME)"; \
+	else \
+		find models -mindepth 1 -maxdepth 1 ! -name .gitkeep -exec rm -rf -- {} +; \
+	fi; \
+	echo "[OK] Espaco liberado. Restante em models/:"; \
+	du -sh models
