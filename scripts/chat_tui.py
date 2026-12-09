@@ -136,6 +136,22 @@ def fetch_server_info(opener: urllib.request.OpenerDirector, base_url: str) -> T
     return model_name, n_ctx
 
 
+_SHARD_RE = re.compile(r"-\d{5}-of-\d{5}$", re.IGNORECASE)
+_QUANT_RE = re.compile(
+    r"[-_.](?:UD-)?(?:I?Q\d[A-Z0-9_]*|F16|F32|BF16|MXFP4[A-Z0-9_]*)$", re.IGNORECASE
+)
+
+
+def prompt_label(model_name: str) -> str:
+    """Rotulo curto do prompt do chat a partir do arquivo GGUF (ex.: 'qwen3.5-9b')."""
+    label = Path(model_name or "").name
+    if label.lower().endswith(".gguf"):
+        label = label[:-5]
+    label = _SHARD_RE.sub("", label)
+    label = _QUANT_RE.sub("", label)
+    return label.lower() or "modelo"
+
+
 ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 
 
@@ -691,7 +707,7 @@ def main() -> int:
                 continue
 
             messages.append({"role": "user", "content": user_input})
-            print(f"\n{C_BOLD}{C_CYAN}qwen4>{C_RESET} ", end="", flush=True)
+            print(f"\n{C_BOLD}{C_CYAN}{prompt_label(model_name)}>{C_RESET} ", end="", flush=True)
             try:
                 reply, pp, tg, tot_tok = stream_chat_completion(
                     opener, base_url, messages, think_on, args.temp, args.max_tokens
