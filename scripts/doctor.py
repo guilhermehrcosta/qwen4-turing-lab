@@ -25,6 +25,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import platform_utils as pu  # noqa: E402
+
 
 # Perfis conhecidos de quantizacao Unsloth GGUF para Qwen4-35B-A3B
 # Engram IQ4_NL separado = ~11.52 GB (streaming direto do SSD/NVMe)
@@ -111,6 +117,8 @@ class GPUInfo:
     has_tensor_cores: bool
     est_bandwidth_gbs: float
     supports_dp4a: bool
+    backend: str = "none"  # cuda | metal | none
+    unified_memory: bool = False  # Apple Silicon: VRAM e RAM sao o mesmo pool
 
 
 @dataclass
@@ -156,6 +164,8 @@ def detect_gpu() -> GPUInfo:
             "--format=csv,noheader,nounits",
         ]
     )
+    if not out and pu.is_apple_silicon():
+        return detect_apple_gpu()
     if not out:
         return GPUInfo(
             detected=False,
@@ -219,6 +229,34 @@ def detect_gpu() -> GPUInfo:
         has_tensor_cores=has_tc,
         est_bandwidth_gbs=est_bw,
         supports_dp4a=dp4a,
+        backend="cuda",
+        unified_memory=False,
+    )
+
+
+def detect_apple_gpu() -> GPUInfo:
+    """
+    Apple Silicon (Metal): a 'VRAM' e o working set que o macOS libera para a GPU dentro
+    da memoria unificada (~2/3 da RAM em Macs ate 36 GB). 'Livre' = min(working set, RAM
+    disponivel agora), ja que GPU e CPU disputam o mesmo pool.
+    """
+    chip = pu.mac_chip_name()
+    total_gb, avail_gb = pu.mac_memory_gb()
+    ws_gb = pu.metal_working_set_gb(total_gb)
+    free_gb = round(min(ws_gb, avail_gb), 2) if avail_gb > 0 else ws_gb
+    return GPUInfo(
+        detected=True,
+        name=f"{chip} GPU (Metal, memoria unificada)",
+        vram_gb=ws_gb,
+        vram_used_gb=round(max(0.0, ws_gb - free_gb), 2),
+        vram_free_gb=free_gb,
+        compute_cap="metal",
+        driver_version=f"macOS {platform.mac_ver()[0] or '?'}",
+        has_tensor_cores=False,
+        est_bandwidth_gbs=pu.apple_bandwidth_gbs(chip),
+        supports_dp4a=False,
+        backend="metal",
+        unified_memory=True,
     )
 
 
@@ -227,6 +265,20 @@ def detect_cpu() -> CPUInfo:
     logical = os.cpu_count() or 1
     physical = max(1, logical // 2)
     flags = set()
+
+    if pu.is_macos():
+        perf, phys, logi = pu.mac_cpu_cores()
+        # Em Apple Silicon usamos so os nucleos de performance para os experts na CPU
+        # (os de eficiencia atrasam o decode). NEON/FMA estao sempre presentes no arm64.
+        return CPUInfo(
+            model=pu.mac_chip_name(),
+            physical_cores=perf if pu.is_apple_silicon() else phys,
+            logical_threads=logi,
+            avx2=False,
+            avx512=False,
+            fma=pu.is_apple_silicon(),
+            f16c=False,
+        )
 
     if os.path.exists("/proc/cpuinfo"):
         try:
@@ -258,6 +310,11 @@ def detect_cpu() -> CPUInfo:
 def detect_memory(cpu: CPUInfo) -> MemoryInfo:
     total_gb = 0.0
     avail_gb = 0.0
+
+    if pu.is_macos():
+        total_gb, avail_gb = pu.mac_memory_gb()
+        bw = pu.apple_bandwidth_gbs(pu.mac_chip_name()) if pu.is_apple_silicon() else 36.0
+        return MemoryInfo(ram_total_gb=total_gb, ram_available_gb=avail_gb, est_ram_bandwidth_gbs=bw)
 
     if os.path.exists("/proc/meminfo"):
         try:
@@ -294,6 +351,16 @@ def detect_storage(path: str = ".") -> StorageInfo:
 
     has_nvme = False
     has_ssd = False
+
+    if pu.is_macos():
+        ssd = pu.mac_storage_is_ssd(path)
+        return StorageInfo(
+            free_gb=free_gb,
+            total_gb=total_gb,
+            has_nvme=ssd and pu.is_apple_silicon(),
+            has_ssd=ssd,
+            storage_class="NVMe" if (ssd and pu.is_apple_silicon()) else ("SATA_SSD" if ssd else "UNKNOWN"),
+        )
 
     lsblk_out = run_cmd(["lsblk", "-d", "-n", "-o", "NAME,ROTA,TRAN"])
     if lsblk_out:
@@ -332,6 +399,7 @@ def detect_toolchain() -> Dict[str, bool]:
         "git",
         "gcc",
         "g++",
+        "clang",
         "cmake",
         "ninja",
         "nvcc",
@@ -342,12 +410,17 @@ def detect_toolchain() -> Dict[str, bool]:
         "hf",
         "huggingface-cli",
     ]
+    if pu.is_macos():
+        tools.extend(["brew", "xcrun"])
     return {t: (shutil.which(t) is not None) for t in tools}
 
 
 def estimate_quant(
     profile: dict, gpu: GPUInfo, cpu: CPUInfo, mem: MemoryInfo, storage: StorageInfo
 ) -> dict:
+    if gpu.unified_memory:
+        return estimate_quant_unified(profile, gpu, mem, storage)
+
     backbone_gb = profile["backbone_gb"]
     disk_needed_gb = round(backbone_gb + ENGRAM_IQ4_GB, 1)
 
@@ -439,12 +512,85 @@ def estimate_quant(
     }
 
 
+def estimate_quant_unified(profile: dict, gpu: GPUInfo, mem: MemoryInfo, storage: StorageInfo) -> dict:
+    """
+    Estimativa para memoria unificada (Apple Silicon / Metal).
+
+    Nao soma 'VRAM + RAM' (e o mesmo pool). O backbone vive na RAM via mmap; o que nao
+    couber na RAM fisica (descontando ~3 GB do macOS) e paginado do SSD a cada token.
+    O Engram fica no SSD via `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`.
+    """
+    backbone_gb = profile["backbone_gb"]
+    disk_needed_gb = round(backbone_gb + ENGRAM_IQ4_GB, 1)
+    disk_ok = storage.free_gb >= (disk_needed_gb + 2.0)
+
+    # Viabilidade: RAM total (apps podem ser fechados) menos ~3 GB do macOS
+    usable_ram = max(0.0, mem.ram_total_gb - 3.0)
+    # Velocidade: na pratica sobram ~4.5 GB a menos (macOS, apps, KV cache e page cache do Engram)
+    speed_ram = max(0.0, mem.ram_total_gb - 4.5)
+    ram_fraction = min(1.0, speed_ram / backbone_gb) if backbone_gb > 0 else 0.0
+
+    active_gb = profile["active_gb_per_tok"]
+    in_ram_gb = active_gb * ram_fraction
+    from_ssd_gb = active_gb * (1.0 - ram_fraction)
+
+    # Metal atinge ~60% da banda teorica no decode; SSD Apple em leituras aleatorias ~2.5 GB/s
+    eff_bw = max(1.0, gpu.est_bandwidth_gbs * 0.60)
+    ssd_bw = 2.5 if storage.storage_class == "NVMe" else 0.8
+    total_time_s = (in_ram_gb / eff_bw) + (from_ssd_gb / ssd_bw) + 0.002 + 0.002
+    tok_s_mid = 1.0 / total_time_s if total_time_s > 0 else 0.0
+    tok_s_low = round(tok_s_mid * 0.55, 1)  # macOS + apps abertos disputam a mesma RAM
+    tok_s_high = round(tok_s_mid * 1.10, 1)
+
+    if usable_ram >= backbone_gb + 1.5 and disk_ok:
+        status = "RECOMENDADO" if profile["name"] == "UD-IQ4_XS" else "VIAVEL"
+    elif usable_ram >= backbone_gb - 1.0 and disk_ok:
+        status = "APERTADO"
+    elif not disk_ok and usable_ram >= backbone_gb - 1.0:
+        status = "FALTA DISCO"
+    elif disk_ok:
+        status = "LENTO (SSD)"
+    else:
+        status = "INVIAVEL (RAM+DISCO)"
+
+    ws = gpu.vram_gb
+    if backbone_gb + 0.5 <= ws:
+        placement = f"Backbone inteiro no working set Metal (~{ws:.1f} GB) | Engram no SSD"
+    else:
+        placement = (
+            f"Atencao+shared+parte dos experts no Metal (~{ws:.1f} GB) | resto dos experts na CPU "
+            f"(--n-cpu-moe){' + paginacao do SSD' if ram_fraction < 1.0 else ''} | Engram no SSD"
+        )
+
+    return {
+        "quant": profile["name"],
+        "backbone_gb": backbone_gb,
+        "engram_gb": ENGRAM_IQ4_GB,
+        "disk_needed_gb": disk_needed_gb,
+        "disk_ok": disk_ok,
+        "status": status,
+        "placement": placement,
+        "baseline_tok_s_range": f"{tok_s_low}–{tok_s_high} tok/s",
+        "custom_potential": "N/A no Metal (ClassLRU e o patch SM 7.5 sao exclusivos de CUDA)",
+        "quality": profile["quality_score"],
+        "quality_note": profile["quality_note"],
+    }
+
+
 def print_doctor(gpu: GPUInfo, cpu: CPUInfo, mem: MemoryInfo, storage: StorageInfo, tools: Dict[str, bool], estimates: List[dict]) -> None:
     print("=" * 76)
     print("  qwen4-turing-lab — Diagnostico de Infraestrutura & Viabilidade")
     print("=" * 76)
     print("\n[1] HARDWARE DETECTADO")
-    if gpu.detected:
+    print(f"  Sistema    : {pu.os_label()}")
+    if gpu.detected and gpu.backend == "metal":
+        print(f"  GPU        : {gpu.name}")
+        print(
+            f"  Memoria    : {mem.ram_total_gb:.1f} GB unificada | working set Metal ~{gpu.vram_gb:.1f} GB "
+            f"({gpu.vram_free_gb:.1f} GB livres agora)"
+        )
+        print(f"  Banda      : ~{gpu.est_bandwidth_gbs:.0f} GB/s (memoria unificada, compartilhada com a CPU)")
+    elif gpu.detected:
         tc_str = "SIM" if gpu.has_tensor_cores else "NAO (prefill mais modesto; decode usa banda GDDR)"
         dp4a_str = "SIM (INT8 rapido)" if gpu.supports_dp4a else "NAO"
         print(f"  GPU        : {gpu.name}")
@@ -460,7 +606,10 @@ def print_doctor(gpu: GPUInfo, cpu: CPUInfo, mem: MemoryInfo, storage: StorageIn
     isa = [k for k, v in [("AVX2", cpu.avx2), ("AVX-512", cpu.avx512), ("FMA", cpu.fma), ("F16C", cpu.f16c)] if v]
     print(f"  CPU        : {cpu.model}")
     print(f"  Nucleos    : {cpu.physical_cores} fisicos / {cpu.logical_threads} threads | ISA: {', '.join(isa) or 'basica'}")
-    print(f"  RAM        : {mem.ram_total_gb:.1f} GB total | {mem.ram_available_gb:.1f} GB disponiveis (~{mem.est_ram_bandwidth_gbs:.0f} GB/s est.)")
+    if gpu.unified_memory:
+        print(f"  RAM        : {mem.ram_available_gb:.1f} GB disponiveis agora de {mem.ram_total_gb:.1f} GB (mesmo pool da GPU)")
+    else:
+        print(f"  RAM        : {mem.ram_total_gb:.1f} GB total | {mem.ram_available_gb:.1f} GB disponiveis (~{mem.est_ram_bandwidth_gbs:.0f} GB/s est.)")
     print(f"  Disco      : {storage.free_gb:.1f} GB livres / {storage.total_gb:.1f} GB | Classe: {storage.storage_class}")
 
     print("\n[2] TOOLCHAIN LOCAL")
@@ -474,7 +623,16 @@ def print_doctor(gpu: GPUInfo, cpu: CPUInfo, mem: MemoryInfo, storage: StorageIn
 
     # Gargalos e dica pratica
     print("\n[4] DIAGNOSTICO DE GARGALOS & PROXIMO PASSO")
-    if gpu.detected and gpu.vram_gb <= 8.0 and mem.ram_total_gb >= 24.0:
+    if gpu.backend == "metal":
+        print("  * Perfil detectado: APPLE SILICON (Metal + memoria unificada).")
+        print("  * Engine: llama.cpp mainline com Metal (o ik_llama.cpp e o patch SM 7.5 sao para CUDA).")
+        print("  * Engram fica no SSD via `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`.")
+        if mem.ram_total_gb < 24.0:
+            print(f"  * ATENCAO: {mem.ram_total_gb:.0f} GB de RAM e pouco para um 35B. Use UD-IQ2_XXS, contexto curto,")
+            print("    feche apps pesados e espere decode lento (experts paginados do SSD) e qualidade reduzida.")
+        if not tools.get("cmake"):
+            print("  * Para compilar o llama.cpp: xcode-select --install && brew install cmake")
+    elif gpu.detected and gpu.vram_gb <= 8.0 and mem.ram_total_gb >= 24.0:
         print("  * Perfil detectado: HIBRIDO (VRAM enxuta + RAM abundante).")
         print("  * Seu maior trunfo: 32 GB+ de RAM segura o backbone inteiro em Q4 sem")
         print("    precisar destruir qualidade com 1-bit; o NVMe segura os 11.5 GB do Engram.")
@@ -491,7 +649,7 @@ def print_doctor(gpu: GPUInfo, cpu: CPUInfo, mem: MemoryInfo, storage: StorageIn
     if storage.free_gb < 35.0:
         print(f"  * ATENCAO DISCO: apenas {storage.free_gb:.1f} GB livres. Libere espaco para ~35 GB")
         print("    se quiser baixar UD-IQ4_XS (~21.5 GB) + Engram IQ4_NL (~11.5 GB).")
-    if not tools.get("nvcc") and gpu.detected:
+    if not tools.get("nvcc") and gpu.detected and gpu.backend == "cuda":
         print("  * Para compilar llama.cpp com CUDA ou a engine Fase 2, instale o CUDA Toolkit (nvcc) + cmake.")
 
 
@@ -526,7 +684,9 @@ def build_profile_summary(
     recommended_quant = viable[0]["quant"].split()[0] if viable else "UD-IQ2_XXS"
     feasible = len(viable) > 0 and storage.storage_class != "HDD"
 
-    if gpu.detected and gpu.compute_cap not in ("N/A", "0.0"):
+    if gpu.backend == "metal":
+        cuda_arch = "metal"
+    elif gpu.detected and gpu.compute_cap not in ("N/A", "0.0"):
         cuda_arch = gpu.compute_cap.replace(".", "").strip()
     else:
         cuda_arch = "cpu"
@@ -534,6 +694,8 @@ def build_profile_summary(
     # Maior contexto seguro mantendo ~1.0 GB+ de folga pro monitor/browser (KV Q8_0 em >= 64k)
     if ctx_override > 0:
         rec_ctx = ctx_override
+    elif gpu.backend == "metal":
+        rec_ctx = default_metal_ctx(mem.ram_total_gb)
     elif gpu.detected and gpu.vram_free_gb >= 5.0:
         rec_ctx = 131072
     elif gpu.detected and gpu.vram_free_gb >= 4.0:
@@ -553,8 +715,11 @@ def build_profile_summary(
         blockers.append("Armazenamento detectado como HDD mecanico (streaming do Engram ficara lento).")
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "platform": pu.system(),
+        "backend": gpu.backend,
+        "recommended_engine": "llama.cpp" if gpu.backend == "metal" else "ik_llama.cpp",
         "feasible": feasible,
         "recommended_quant": recommended_quant,
         "recommended_cuda_arch": cuda_arch,
@@ -568,6 +733,17 @@ def build_profile_summary(
         "has_nvcc": tools.get("nvcc", False),
         "blockers": blockers,
     }
+
+
+def default_metal_ctx(ram_total_gb: float) -> int:
+    """Contexto padrao para Apple Silicon (KV cache disputa a mesma memoria unificada)."""
+    if ram_total_gb >= 48.0:
+        return 65536
+    if ram_total_gb >= 30.0:
+        return 32768
+    if ram_total_gb >= 22.0:
+        return 16384
+    return 8192
 
 
 def save_hardware_profile(profile: dict, path: Path = Path("results/.hardware_profile.json")) -> None:
@@ -621,7 +797,7 @@ def main() -> int:
     if not args.no_save:
         print(
             f"\n[OK] Perfil salvo em results/.hardware_profile.json "
-            f"(quant={profile_summary['recommended_quant']} | CUDA_ARCH={profile_summary['recommended_cuda_arch']} | ctx={profile_summary['recommended_ctx']})."
+            f"(quant={profile_summary['recommended_quant']} | backend={profile_summary['recommended_cuda_arch']} | ctx={profile_summary['recommended_ctx']})."
         )
         print("     `make cli`, `make web` e `make full` ja usam esse perfil automaticamente!")
     return 0
