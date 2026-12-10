@@ -123,44 +123,105 @@ def inspect_supported_flags(binary: Optional[str]) -> Tuple[Set[str], str]:
 DISPLAY_HEADROOM_GB = 0.85  # Margem extra para monitor/desktop/compositor nao engasgar
 DEFAULT_RAM_HEADROOM_GB = 6.0  # Folga obrigatoria de RAM pro SO/tmux/browser
 MOE_CACHE_CPU_SHARE = "0.92"  # Roofline: evita entupir PCIe 3.0 (12 GB/s) mantendo 92% dos misses na DDR4
+KV_PROFILE_CHOICES = ("auto", "iq4_nl", "q4_0", "q6_q4", "q8_0", "f16")
 
 
 METAL_OS_HEADROOM_GB = 1.0  # Margem no working set Metal p/ WindowServer/apps
 QWEN4_CORE_GB = 2.85  # Atencao DeltaNet/QSA + shared experts + compute buffer (~2.85 GiB medidos)
 
 
-def wants_q8_kv(ctx_size: int, gpu: GPUInfo) -> bool:
-    """KV Q8_0: >= 64k em GPUs CUDA <= 8 GB; >= 32k no Metal ate 24 GB de working set."""
-    if gpu.backend == "metal":
-        return ctx_size >= 32768 and gpu.vram_gb <= 24.0
-    return ctx_size >= 65536 and gpu.vram_gb <= 8.5
+def resolve_kv_types(
+    ctx_size: int,
+    vram_gb: float,
+    kv_profile: str = "auto",
+    backend: str = "cuda",
+    qwen4: bool = True,
+) -> Tuple[Optional[str], Optional[str], Optional[str], str]:
+    """
+    Resolve (type_k, type_v, indexer_type_k, resumo) para Qwen4 (30x DeltaNet + 10x QSA) ou GGUF generico.
+    - Linux/CUDA + Qwen4: mantem o indexer QSA em Q8_0 (-ictk q8_0, -188 MiB em 128k sem perda de recall);
+      em GPUs <= 8.5 GB e ctx >= 128k, 'auto' usa iq4_nl + ictk q8_0 (validado 6/6 em 66k tokens).
+    - macOS/Metal: usa Q8_0 >= 32k ate 24 GB de working set (llama.cpp mainline, sem -ictk).
+    - Modelos genericos (nao-Qwen4): nunca emite -ictk; em 'auto' usa Q8_0 apenas em contextos longos.
+    """
+    prof = (kv_profile or "auto").strip().lower()
+    idx_type = "q8_0" if (qwen4 and backend != "metal") else None
+    if prof == "f16":
+        return None, None, None, "f16"
+    if prof == "q8_0":
+        return "q8_0", "q8_0", idx_type, "q8_0 + ictk q8_0" if idx_type else "q8_0"
+    if prof == "q6_q4":
+        return "q6_0", "q4_0", idx_type, "q6_0/q4_0 + ictk q8_0" if idx_type else "q6_0/q4_0"
+    if prof == "q4_0":
+        return "q4_0", "q4_0", idx_type, "q4_0 + ictk q8_0" if idx_type else "q4_0"
+    if prof == "iq4_nl":
+        return "iq4_nl", "iq4_nl", idx_type, "iq4_nl + ictk q8_0" if idx_type else "iq4_nl"
 
-
-def estimate_kv_cache_gb(ctx_size: int, vram_gb: float, backend: str = "cuda") -> float:
-    """Estima footprint do KV cache do Qwen4 (30x DeltaNet fixo + 10x QSA; >=64k em Q8_0 p/ <=8GB)."""
+    # Modo 'auto'
     if backend == "metal":
-        uses_q8 = ctx_size >= 32768 and vram_gb <= 24.0
-    else:
-        uses_q8 = (ctx_size >= 65536 and vram_gb <= 8.5)
-    if uses_q8:
-        # Medido real: 64k Q8_0 = 0.92 GiB, 128k Q8_0 = 1.78 GiB, 192k Q8_0 = 2.64 GiB
-        return round(0.08 + (ctx_size / 65536.0) * 0.88, 2)
-    # Medido real: 32k F16 = 0.79 GiB, 64k F16 = 1.51 GiB
-    return round(0.08 + (ctx_size / 32768.0) * 0.72, 2)
+        if ctx_size >= 32768 and vram_gb <= 24.0:
+            return "q8_0", "q8_0", None, "q8_0 (auto Metal >=32k)"
+        return None, None, None, "f16"
+
+    if not qwen4:
+        if ctx_size >= 32768 and vram_gb <= 8.5:
+            return "q8_0", "q8_0", None, "q8_0 (auto generico >=32k)"
+        return None, None, None, "f16"
+
+    # Modo 'auto' calibrado empiricamente no laboratorio (Qwen4 + CUDA)
+    if vram_gb <= 8.5:
+        if ctx_size >= 131072:
+            return "iq4_nl", "iq4_nl", "q8_0", "iq4_nl + ictk q8_0 (auto >=128k)"
+        if ctx_size >= 65536:
+            return "q8_0", "q8_0", "q8_0", "q8_0 + ictk q8_0 (auto 64k)"
+        if ctx_size >= 32768:
+            return None, None, "q8_0", "f16 + ictk q8_0 (auto 32k)"
+        return None, None, None, "f16"
+
+    if ctx_size >= 131072:
+        return "q8_0", "q8_0", "q8_0", "q8_0 + ictk q8_0 (auto >=128k)"
+    return None, None, None, "f16"
+
+
+def estimate_kv_cache_gb(
+    ctx_size: int, vram_gb: float, kv_profile: str = "auto", backend: str = "cuda"
+) -> float:
+    """Estima footprint real (GiB) do KV + indexer QSA + estado fixo DeltaNet (medido no llama_kv_cache_init)."""
+    ctk, ctv, ictk, _ = resolve_kv_types(ctx_size, vram_gb, kv_profile=kv_profile, backend=backend, qwen4=True)
+    # 30 camadas Gated DeltaNet fixas: ~63 MiB (0.062 GiB)
+    fixed_deltanet_gb = 0.062
+
+    # Tamanho medido por 131072 tokens para cada tensor (K ou V) das 10 camadas QSA
+    per_128k_half = {
+        None: 1.331,      # f16 (~1363 MiB por K ou V)
+        "f16": 1.331,
+        "q8_0": 0.665,    # 681.33 MiB medidos
+        "q6_0": 0.509,    # 521.02 MiB medidos
+        "q5_0": 0.431,
+        "q4_0": 0.352,    # 360.70 MiB medidos
+        "iq4_nl": 0.352,  # 360.70 MiB medidos
+    }
+    # Indexer QSA (cache_kr + cache_kp) por 131072 tokens: f16 = 400.78 MiB, q8_0 = 212.92 MiB
+    per_128k_idx = 0.208 if ictk == "q8_0" else 0.391
+
+    per_128k_total = per_128k_half.get(ctk, 0.665) + per_128k_half.get(ctv, 0.665) + per_128k_idx
+    return round(fixed_deltanet_gb + (ctx_size / 131072.0) * per_128k_total, 2)
 
 
 def compute_auto_moe_cache_mib(
-    gpu: GPUInfo, ctx_size: int, n_cpu_moe: int, safe_vram: bool
+    gpu: GPUInfo, ctx_size: int, n_cpu_moe: int, safe_vram: bool, kv_profile: str = "auto"
 ) -> int:
     """Calcula orcamento seguro para ClassLRU MoE Cache usando a VRAM livre que sobra apos contexto + monitor."""
     if not gpu.detected or n_cpu_moe <= 0 or gpu.backend != "cuda":
         # ClassLRU (--moe-cache-mib) e uma feature CUDA do ik_llama.cpp
         return 0
-    base_model_gb = 2.85  # Atencao DeltaNet/QSA + shared experts + compute buffer (~2.85 GiB medidos)
-    kv_gb = estimate_kv_cache_gb(ctx_size, gpu.vram_gb)
+    # Medido real na 1660 Super: 2016 MiB modelo + 493 MiB compute + ~125 MiB runtime = ~2.57 GiB
+    # Reserva +0.10 GiB extras em ctx >= 128k para pico de workspace no prefill longo (medido em 66k!)
+    base_model_gb = 2.70 if ctx_size >= 131072 else 2.60
+    kv_gb = estimate_kv_cache_gb(ctx_size, gpu.vram_gb, kv_profile=kv_profile)
     monitor_margin_gb = (DISPLAY_HEADROOM_GB + 0.45) if safe_vram else (DISPLAY_HEADROOM_GB + 0.15)
     spare_gb = gpu.vram_free_gb - (base_model_gb + kv_gb + monitor_margin_gb)
-    if spare_gb < 0.40:
+    if spare_gb < 0.35:
         return 0
     # Arredonda para baixo em multiplos de 128 MiB (limite seguro p/ nao encostar no monitor)
     mib = int((spare_gb * 1024) // 128) * 128
@@ -215,7 +276,7 @@ def compute_metal_budget(
     headroom = METAL_OS_HEADROOM_GB + (0.5 if safe_vram else 0.0)
     # O que o Metal pode usar sem brigar com o macOS (working set e RAM fisica menos ~3 GB)
     usable = round(max(0.0, min(gpu.vram_gb, mem.ram_total_gb - 3.0) - headroom), 2)
-    kv_gb = estimate_kv_cache_gb(ctx_size, gpu.vram_gb, "metal")
+    kv_gb = estimate_kv_cache_gb(ctx_size, gpu.vram_gb, kv_profile="auto", backend="metal")
     experts_gb = max(0.1, backbone_gb - QWEN4_CORE_GB)
     room = usable - QWEN4_CORE_GB - kv_gb
 
@@ -355,8 +416,10 @@ def check_guardrails(
     storage: StorageInfo,
     model_path: Path,
     ctx_size: int,
+    kv_profile: str,
     extra_args: List[str],
     allow_unsafe: bool,
+    qwen4: bool = True,
 ) -> Tuple[List[str], List[str]]:
     """Retorna (warnings, blocking_errors)."""
     warnings: List[str] = []
@@ -396,11 +459,15 @@ def check_guardrails(
             "feche abas/apps com aceleracao GPU ou use --safe-vram."
         )
 
-    if gpu.backend == "cuda" and gpu.vram_free_gb <= 5.5 and ctx_size > 131072:
-        warnings.append(
-            f"Contexto ({ctx_size}) esta acima de 128k para {gpu.vram_free_gb:.1f} GB de VRAM livre; "
-            "pode deixar menos de 500 MiB livres pro monitor/browser. Prefira --ctx 65536 ou 131072."
-        )
+    if qwen4 and gpu.backend == "cuda" and gpu.vram_gb <= 8.5:
+        est_kv = estimate_kv_cache_gb(ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend)
+        est_left = gpu.vram_free_gb - (2.60 + est_kv)
+        if est_left < 0.60:
+            warnings.append(
+                f"Contexto ({ctx_size:,}) com KV '{kv_profile}' (~{est_kv:.2f} GB) deixa apenas "
+                f"~{max(0.0, est_left):.2f} GB livres na VRAM para monitor/browser. "
+                "Use --kv-profile iq4_nl (ou auto) ou reduza --ctx."
+            )
 
     # 4. Verifica tamanho do arquivo de modelo vs RAM disponivel (quando arquivo existe)
     if model_path.exists() and gpu.unified_memory:
@@ -444,6 +511,7 @@ def build_command(
     ctx_size: int,
     threads: int,
     moe_cache_mib: int,
+    kv_profile: str,
     extra_args: List[str],
     qwen4: bool = True,
 ) -> Tuple[List[str], List[Tuple[str, str]]]:
@@ -467,6 +535,7 @@ def build_command(
                 "--flash-attn",
                 "-ctk",
                 "-ctv",
+                "-ictk",
                 "-dple",
                 "-dexp",
                 "--moe-cache-mib",
@@ -585,20 +654,34 @@ def build_command(
             else " para calcular os experts offloaded sem thrashing de SMT."))
     )
 
-    # Flash Attention + KV Cache Q8_0 automatico para contextos longos (>= 64k) em GPUs <= 8 GB
+    # Flash Attention + KV Cache & Indexer QSA calibrados para VRAM disponivel
     if gpu.detected and ngl > 0:
         if has_flag("-fa"):
             cmd.extend(["-fa", "on"])
             explanations.append(
                 ("-fa on", "Ativa Flash Attention nas camadas QSA para economizar VRAM no contexto.")
             )
+        ctk, ctv, ictk, kv_desc = resolve_kv_types(
+            ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend, qwen4=qwen4
+        )
         already_kv = any(f in extra_args for f in ("-ctk", "--cache-type-k", "-ctv", "--cache-type-v"))
-        if (not already_kv) and wants_q8_kv(ctx_size, gpu):
-            if has_flag("-ctk") and has_flag("-ctv"):
-                cmd.extend(["-ctk", "q8_0", "-ctv", "q8_0"])
-                explanations.append(
-                    ("-ctk q8_0 -ctv q8_0", "Quantiza o KV cache em 8-bit (~50% menos VRAM em 64k/128k, preservando folga pro monitor).")
+        already_ictk = any(f in extra_args for f in ("-ictk", "--indexer-cache-type-k"))
+        if (not already_kv) and ctk and ctv and has_flag("-ctk") and has_flag("-ctv"):
+            cmd.extend(["-ctk", ctk, "-ctv", ctv])
+            if qwen4:
+                kv_est = estimate_kv_cache_gb(ctx_size, gpu.vram_gb, kv_profile=kv_profile, backend=gpu.backend)
+                kv_note = f"Perfil KV ({kv_desc}): encolhe o KV das 10 camadas QSA (~{kv_est:.2f} GB total c/ indexer), liberando ClassLRU ou 256k."
+            else:
+                kv_note = f"Perfil KV ({kv_desc}): reduz uso de VRAM/memoria no contexto longo."
+            explanations.append((f"-ctk {ctk} -ctv {ctv}", kv_note))
+        if qwen4 and (not already_ictk) and ictk and has_flag("-ictk"):
+            cmd.extend(["-ictk", ictk])
+            explanations.append(
+                (
+                    f"-ictk {ictk}",
+                    "Quantiza o indexer K-cache do Qwen4 (QSA) de f16 para 8-bit (-188 MiB em 128k, 100% recall em 66k tokens).",
                 )
+            )
 
     # Descoberta Roofline: ClassLRU MoE VRAM Cache + cpu-share 0.92 (+70% a +80% no decode sem entupir PCIe 3.0!)
     already_cache = any(f == "--moe-cache-mib" for f in extra_args)
@@ -638,6 +721,7 @@ def main() -> int:
     parser.add_argument("--ngl", type=int, default=-1, help="Sobrescreve camadas na GPU (-ngl); util em modelos genericos grandes")
     parser.add_argument("--threads", type=int, default=0, help="Sobrescreve threads CPU (padrao: nucleos fisicos)")
     parser.add_argument("--safe-vram", action="store_true", help="Modo ultra-conservador de VRAM (evita OOM em uso paralelo)")
+    parser.add_argument("--kv-profile", choices=list(KV_PROFILE_CHOICES) + [""], default="", help="Perfil de quantizacao do KV+indexer (vazio = perfil salvo ou auto)")
     parser.add_argument("--moe-cache-mib", type=int, default=-1, help="-1 = automatico (usa VRAM sobrando apos ctx+monitor); 0 = desativado")
     parser.add_argument("--ram-headroom", type=float, default=-1.0, help="Folga minima de RAM livre (GiB; padrao: perfil ou 6.0)")
     parser.add_argument("--no-cgroup", action="store_true", help="Desativa teto rigido via systemd-run cgroup v2")
@@ -698,7 +782,8 @@ def main() -> int:
     qwen4 = is_qwen4_model(model_path)
 
     saved_ctx = int(saved_profile.get("recommended_ctx", 0) or 0)
-    requested_ctx = args.ctx if args.ctx > 0 else saved_ctx
+    # Em modelos genericos (nao-Qwen4), nao herda o 128k/256k salvo do Qwen4 (DeltaNet) sem --ctx explicito
+    requested_ctx = args.ctx if args.ctx > 0 else (saved_ctx if qwen4 else 0)
     budget = compute_safe_budget(
         gpu, mem, args.safe_vram, backbone_gb=backbone_gb, ctx_hint=requested_ctx, qwen4=qwen4
     )
@@ -713,8 +798,11 @@ def main() -> int:
     threads = args.threads if args.threads > 0 else max(1, cpu.physical_cores)
     extra_list = shlex.split(args.extra_args) if args.extra_args.strip() else []
 
+    saved_kv_profile = str(saved_profile.get("kv_profile", "auto") or "auto")
+    kv_profile = args.kv_profile if args.kv_profile else saved_kv_profile
+
     warnings, errors = check_guardrails(
-        gpu, mem, storage, model_path, ctx_size, extra_list, args.allow_unsafe
+        gpu, mem, storage, model_path, ctx_size, kv_profile, extra_list, args.allow_unsafe, qwen4=qwen4
     )
 
     # Resolve porta: perfil/CLI -> se ocupada por outro processo, pega a proxima livre!
@@ -732,7 +820,7 @@ def main() -> int:
     elif saved_cache_mode == "off":
         moe_cache_mib = 0
     else:
-        moe_cache_mib = compute_auto_moe_cache_mib(gpu, ctx_size, n_cpu_moe, args.safe_vram)
+        moe_cache_mib = compute_auto_moe_cache_mib(gpu, ctx_size, n_cpu_moe, args.safe_vram, kv_profile=kv_profile)
 
     binary_display = binary or (
         f"third_party/{engine_kind}/build/bin/{'llama-server' if args.mode == 'server' else 'llama-cli'}"
@@ -752,6 +840,7 @@ def main() -> int:
         ctx_size=ctx_size,
         threads=threads,
         moe_cache_mib=moe_cache_mib,
+        kv_profile=kv_profile,
         extra_args=extra_list,
         qwen4=qwen4,
     )

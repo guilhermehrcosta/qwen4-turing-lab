@@ -4,9 +4,12 @@ MODEL ?=
 REPO ?=
 FILE ?=
 CTX ?= 0
+KV_PROFILE ?=
 PORT ?= 0
 LABEL ?= baseline-ik-llama
 API_URL ?= http://127.0.0.1:8080/v1/chat/completions
+QUALITY_MODE ?= short
+LONG_TOKENS ?= 16384
 NGL ?= 99
 NCMOE ?= 40
 FORCE ?= 0
@@ -14,7 +17,7 @@ NAME ?=
 YES ?= 0
 PROFILE_FILE := results/.hardware_profile.json
 
-.PHONY: help setup install config download doctor doctor-json estimate dry server cli chat web full bench bench-baseline quality quality-check roofline compare privacy-check clean list-models clean-models
+.PHONY: help setup install config download doctor doctor-json estimate dry server cli chat cli-big big-ctx cli-fast fast-ctx web full bench bench-baseline quality quality-check quality-long quality-all roofline compare privacy-check clean list-models clean-models
 
 help:
 	@echo ""
@@ -23,11 +26,13 @@ help:
 	@echo "  [1. Primeiros Passos — Wizard TUI interativo]"
 	@echo "  make setup             Wizard passo a passo: diagnostico, quant, CTX, build e download"
 	@echo "  make install           Alias de make setup"
-	@echo "  make config            Altera contexto padrao (32k/64k/128k), quant e folga de RAM"
+	@echo "  make config            Altera contexto padrao (32k/64k/128k/256k), quant e folga de RAM"
 	@echo ""
 	@echo "  [2. Uso Diario — 1 comando so, usa o perfil salvo (altere na hora com /config)]"
-	@echo "  make cli               Chat TUI no terminal com telemetria (sobe servidor se precisar)"
+	@echo "  make cli               Chat TUI no terminal com telemetria (usa perfil salvo em /config)"
 	@echo "  make chat              Alias de make cli"
+	@echo "  make big-ctx           Chat TUI direto em 256k na VRAM (IQ4_NL + -ictk q8_0, ~31.5 tok/s)"
+	@echo "  make fast-ctx          Chat TUI direto em 32k com ClassLRU maximo (~40-41 tok/s)"
 	@echo "  make web               Sobe o servidor seguro e abre a interface Web no navegador"
 	@echo "  make full              Sobe o servidor + abre Web no navegador + Chat TUI no terminal"
 	@echo "  make server            Sobe apenas a API local OpenAI-compatible (127.0.0.1:$(PORT))"
@@ -40,7 +45,9 @@ help:
 	@echo "  make download REPO=<org/repo> FILE=<arquivo.gguf>  Baixa qualquer GGUF do Hugging Face"
 	@echo "                         (depois: make cli MODEL=models/<repo>/<arquivo.gguf>)"
 	@echo "  make bench             Benchmark protegido (cgroup + -dple -dexp + choom)"
-	@echo "  make quality           Suite de 8 prompts de qualidade contra o servidor local"
+	@echo "  make quality           Suite de 8 prompts rapidos de qualidade contra o servidor local"
+	@echo "  make quality-long      Suite de contexto longo (~$(LONG_TOKENS) tokens: recall, distratores K, temporal, multi-hop V, code)"
+	@echo "  make quality-all       Roda suite rapida (8) + contexto longo (6) na mesma execucao"
 	@echo "  make roofline          Compila e roda o micro-benchmark CUDA/DDR4/NVMe (Fase 2 PoC, so Linux+NVIDIA)"
 	@echo "  make compare           Compara JSONs de benchmark em results/ lado a lado"
 	@echo "  make privacy-check     Garante zero paths pessoais ou segredos antes do git push"
@@ -71,7 +78,7 @@ estimate:
 	@$(PYTHON) scripts/doctor.py --mode estimate
 
 dry:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --dry-run
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --dry-run
 
 download:
 	@if [ -n "$(REPO)" ]; then \
@@ -98,27 +105,49 @@ download:
 	fi
 
 server:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)"
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)"
 
 cli:
 	@$(PYTHON) scripts/chat_tui.py \
 		--model "$(MODEL)" \
 		--port "$(PORT)" \
 		--ctx "$(CTX)" \
+		--kv-profile "$(KV_PROFILE)" \
 		--ensure-server
 
 chat: cli
+
+cli-big: big-ctx
+
+big-ctx:
+	@$(PYTHON) scripts/chat_tui.py \
+		--model "$(MODEL)" \
+		--port "$(PORT)" \
+		--ctx 262144 \
+		--kv-profile auto \
+		--ensure-server
+
+cli-fast: fast-ctx
+
+fast-ctx:
+	@$(PYTHON) scripts/chat_tui.py \
+		--model "$(MODEL)" \
+		--port "$(PORT)" \
+		--ctx 32768 \
+		--kv-profile auto \
+		--ensure-server
 
 full:
 	@$(PYTHON) scripts/chat_tui.py \
 		--model "$(MODEL)" \
 		--port "$(PORT)" \
 		--ctx "$(CTX)" \
+		--kv-profile "$(KV_PROFILE)" \
 		--ensure-server \
 		--open-browser
 
 web:
-	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --open-browser
+	@$(PYTHON) scripts/run_safe.py --model "$(MODEL)" --port "$(PORT)" --ctx "$(CTX)" --kv-profile "$(KV_PROFILE)" --open-browser
 
 bench: bench-baseline
 
@@ -142,7 +171,23 @@ quality: quality-check
 quality-check:
 	@$(PYTHON) scripts/quality_eval.py \
 		--api-url "$(API_URL)" \
+		--mode "$(QUALITY_MODE)" \
+		--long-tokens "$(LONG_TOKENS)" \
 		--label "quality-$(LABEL)"
+
+quality-long:
+	@$(PYTHON) scripts/quality_eval.py \
+		--api-url "$(API_URL)" \
+		--mode long \
+		--long-tokens "$(LONG_TOKENS)" \
+		--label "quality-long-$(LABEL)"
+
+quality-all:
+	@$(PYTHON) scripts/quality_eval.py \
+		--api-url "$(API_URL)" \
+		--mode all \
+		--long-tokens "$(LONG_TOKENS)" \
+		--label "quality-all-$(LABEL)"
 
 compare:
 	@$(PYTHON) scripts/compare_runs.py
@@ -178,7 +223,7 @@ list-models:
 
 clean-models:
 	@if [ -n "$(NAME)" ]; then \
-		case "$(NAME)" in */*|.|..|.gitkeep) echo "[ERRO] NAME deve ser so o nome de uma pasta em models/ (veja: make list-models)"; exit 1;; esac; \
+		case "$(NAME)" in */*|.|..|.gitkeep|*[*?]*) echo "[ERRO] NAME deve ser so o nome de uma pasta em models/ (veja: make list-models)"; exit 1;; esac; \
 		[ -e "models/$(NAME)" ] || { echo "[ERRO] models/$(NAME) nao existe. Veja: make list-models"; exit 1; }; \
 		echo "[INFO] Sera apagado (sem lixeira, nao da para desfazer):"; \
 		du -sh "models/$(NAME)"; \

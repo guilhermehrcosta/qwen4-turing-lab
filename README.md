@@ -1,6 +1,6 @@
 # qwen4-turing-lab
 
-**Run a 56B-parameter MoE model (`Qwen4-35B-A3B` + `20.5B Engram`) at up to 41.8 tok/s (and up to 128K context) on a 6 GB GTX 1660 SUPER + 32 GB RAM + NVMe — with auto-budgeted ClassLRU VRAM expert caching, kernel-level OOM protection, Turing SM 7.5 patches, and a zero-dependency terminal TUI.**
+**Run a 56B-parameter MoE model (`Qwen4-35B-A3B` + `20.5B Engram`) at up to 41.8 tok/s (and up to 256K context) on a 6 GB GTX 1660 SUPER + 32 GB RAM + NVMe — with auto-budgeted ClassLRU VRAM expert caching, kernel-level OOM protection, Turing SM 7.5 patches, and a zero-dependency terminal TUI.**
 
 ---
 
@@ -29,6 +29,13 @@ make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
 ```
 
 Need disk space? `make list-models` shows what is downloaded, and `make clean-models NAME=UD-IQ4_XS` frees the ~30 GB Qwen4 quant (asks for confirmation first). See [Running other GGUF models](#running-other-gguf-models-eg-a-9b-that-fits-a-16-gb-mac) for how the generic mode works.
+
+---
+
+## Latest Updates
+
+- **KV `IQ4_NL` + QSA Indexer `Q8_0` (`-ictk q8_0`)** — 128K + ClassLRU (**37.9–39.3 tok/s**), **256K in 6 GB VRAM (31.5 tok/s)**, 6/6 pass at 66.1K tokens (`make big-ctx` / `make quality-long`) · [docs/KV_CACHE_EXPLORATION.md](docs/KV_CACHE_EXPLORATION.md)
+- **Phase 2 Roofline & ClassLRU MoE Cache** — SM 7.5 roofline (`make roofline`) + `classlru` (`cpu-share 0.92`) unlocking **41.8 tok/s (+79.9%)** · [docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)
 
 ---
 
@@ -239,6 +246,7 @@ make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
 | `make setup` *(alias `make install`)* | Interactive TUI wizard: checks hardware & `apt`/`brew` deps, picks quant/context/RAM headroom, compiles `ik_llama.cpp` (+ SM 7.5 patch) on Linux or `llama.cpp` with Metal on macOS, and downloads GGUF shards. |
 | `make config` | Quick interactive config switcher (quant, context, RAM headroom) without rebuilding. |
 | `make cli` *(alias `make chat`)* | Pure-stdlib terminal chat TUI with live `tok/s`, context `%`, VRAM, RAM, `LLM mmap`, and live `/config` tabbed panel. |
+| `make big-ctx` / `make fast-ctx` | One-command chat shortcuts: **256K** in VRAM (`iq4_nl + -ictk q8_0`, ~31.5 tok/s) or **32K** with max ClassLRU (~40–41 tok/s). |
 | `make web` | Starts the guardrail-protected server (auto-avoiding busy ports) and opens the Web UI. |
 | `make full` | Launches both the browser Web UI and the terminal TUI against the same local server. |
 | `make server` | Runs only the OpenAI-compatible local API (`127.0.0.1:8080`) in the foreground. |
@@ -248,7 +256,7 @@ make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
 | `make doctor` / `make estimate` | Non-interactive hardware diagnostics and quantization feasibility table. |
 | `make dry` | Prints the exact safe command and explains every flag without launching anything. |
 | `make bench` | Runs the cgroup-protected reproducible benchmark (`prefill`, `decode`, VRAM, RAM). |
-| `make quality` | Runs the 8-prompt deterministic quality suite (`eval/prompts.json`). |
+| `make quality` / `make quality-long` | Runs the 8-prompt fast suite (`eval/prompts.json`) or the 6-probe long-context degradation suite (`LONG_TOKENS=16384\|65536`). |
 | `make roofline` | Compiles and runs the SM 7.5 CUDA/DDR4/NVMe roofline micro-benchmark ([engine/poc/roofline_bench.cu](engine/poc/roofline_bench.cu)). Linux + NVIDIA only. |
 | `make compare` | Prints a Markdown comparison table across benchmark JSON runs in `results/`. |
 | `make privacy-check` | Scans all tracked files for accidental local user paths or secrets before pushing. |
@@ -275,6 +283,7 @@ qwen4-turing-lab/
 │   └── prompts.json                # Curated reasoning, JSON, TypeScript, debug, and Engram tests
 ├── docs/
 │   ├── ARCHITECTURE.md             # Qwen4 MoE + DeltaNet + Engram deep dive & memory hierarchy
+│   ├── KV_CACHE_EXPLORATION.md     # KV IQ4_NL + QSA indexer Q8_0: 128K+ClassLRU (~39 tok/s) & 256K in 6 GB VRAM
 │   ├── PHASE2_VERDICT.md           # Bare-metal roofline report: why ClassLRU wins on x86 vs custom C on ARM NPUs
 │   └── REPLICATE_GUIDE.md          # Adapting to 4 GB–24 GB+ GPUs, Apple Silicon, or other models
 ├── engine/
@@ -291,7 +300,8 @@ qwen4-turing-lab/
 - [x] **Phase 0:** Diagnostics, feasibility estimator, privacy checks, and zero-dependency terminal TUI
 - [x] **Phase 1:** Reproducible `ik_llama.cpp` baseline on GTX 1660 SUPER 6 GB (**31.4 tok/s** decode, **128K context**, **8/8 quality**, Turing SM 7.5 patch + kernel OOM guardrails)
 - [x] **Phase 2:** Bare-metal SM 7.5 roofline PoC (`make roofline`), empirical verdict on custom C/CUDA vs. ARM NPUs ([docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)), and auto-budgeted **ClassLRU VRAM Expert Cache (`cpu-share 0.92`)** unlocking **41.81 tok/s (+79.9%)**
-- [x] **Cross-platform:** macOS Apple Silicon support (mainline `llama.cpp` + Metal, unified-memory budgeting, SSD Engram via `--load-mode mmap --lazy-mode on`)
+- [x] **Phase 3 (KV & QSA Indexer):** Auto `iq4_nl` KV + `-ictk q8_0` indexer ([docs/KV_CACHE_EXPLORATION.md](docs/KV_CACHE_EXPLORATION.md)) — cuts 128K KV from **1827 → 997 MiB**, re-enabling ClassLRU at 128K (**37.9–39.3 tok/s**), unlocking **256K in 6 GB VRAM (31.5 tok/s)**, validated **6/6 (100%)** at **66.1K tokens** (`make quality-long`)
+- [x] **Cross-platform & Generic GGUFs:** macOS Apple Silicon support (mainline `llama.cpp` + Metal, unified-memory budgeting, SSD Engram via `--load-mode mmap --lazy-mode on`), generic GGUF launcher (`make download REPO=... FILE=...`), and `make list-models` / `make clean-models`
 - [ ] **Future Experiments:** Async NVMe Engram prefetch (`io_uring`) & speculative drafting (`DFlash2` / MTP head) evaluation on Turing SM 7.5
 
 ---
