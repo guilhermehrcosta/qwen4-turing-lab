@@ -4,6 +4,34 @@
 
 ---
 
+## Quick Start
+
+```bash
+git clone https://github.com/luisfelrib/qwen4-turing-lab.git
+cd qwen4-turing-lab
+make setup   # wizard: hardware check, quant/context picker, SM 7.5 build, model download (~30 GB)
+make chat    # terminal chat — starts and stops the local server for you
+```
+
+![make chat answering a question at 128K context on a GTX 1660 SUPER](docs/assets/make-chat-128k.gif)
+
+*Real `make chat` session at 128K context on the 6 GB GTX 1660 SUPER (warm page cache; model-load wait trimmed, token streaming is real time).*
+
+The same commands work on **Linux (NVIDIA/CUDA or CPU-only)** and **macOS (Apple Silicon/Metal)** — the scripts detect the platform and pick the right engine and flags.
+
+Prerequisites — Ubuntu/Debian: `sudo apt install -y cmake ninja-build nvidia-cuda-toolkit libcurl4-openssl-dev`; macOS: `xcode-select --install && brew install cmake`. Prefer a browser? `make web` opens the built-in Web UI, `make full` runs both.
+
+**Lighter models (no 30 GB download):** if Qwen4-35B is too heavy for your machine (e.g. a 16 GB Mac or a small GPU), run any smaller GGUF from Hugging Face with the same launcher. A Qwen3.5 9B in `Q4_K_M` is a ~5.7 GB download:
+
+```bash
+make download REPO=unsloth/Qwen3.5-9B-GGUF FILE=Qwen3.5-9B-Q4_K_M.gguf
+make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
+```
+
+Need disk space? `make list-models` shows what is downloaded, and `make clean-models NAME=UD-IQ4_XS` frees the ~30 GB Qwen4 quant (asks for confirmation first). See [Running other GGUF models](#running-other-gguf-models-eg-a-9b-that-fits-a-16-gb-mac) for how the generic mode works.
+
+---
+
 ## Why This Project Exists
 
 Inspired by bare-metal edge experiments running `Qwen4-35B-A3B` on phones (e.g., streaming the 11.5 GB Engram table directly from flash storage), this repository is an **open, reproducible engineering lab** for modest desktop hardware:
@@ -161,43 +189,6 @@ VRAM: 4.56/6.0GB (1.06GB free)  |  RAM: 5.3/31.2GB (25.9GB free)  |  LLM: 2.1GB 
 │ ←/→/Tab trocar aba   ↑/↓ opcao   Enter salvar & aplicar   Esc cancelar     │
 ╰────────────────────────────────────────────────────────────────────────────╯
 ```
-
----
-
-## Quick Start (2 Commands)
-
-The same commands work on **Linux (NVIDIA/CUDA or CPU-only)** and **macOS (Apple Silicon/Metal)** — the scripts detect the platform and pick the right engine and flags.
-
-**Prerequisites (Ubuntu/Debian):**
-```bash
-sudo apt update && sudo apt install -y cmake ninja-build nvidia-cuda-toolkit libcurl4-openssl-dev
-```
-
-**Prerequisites (macOS, Apple Silicon):**
-```bash
-xcode-select --install   # clang + Metal SDK + git
-brew install cmake
-```
-
-**Install & Run:**
-```bash
-# 1. Interactive wizard: hardware check, quant & context picker, SM 7.5 build, and model download
-make setup
-
-# 2. Daily usage (remembers your saved quant, context, RAM headroom, and port)
-make cli    # Pure terminal chat TUI (auto-starts & stops local server cleanly)
-make web    # Starts safe server and opens built-in Web UI in your browser
-make full   # Opens Web UI + Terminal TUI together
-```
-
-**Lighter models (no 30 GB download):** if Qwen4-35B is too heavy for your machine (e.g. a 16 GB Mac or a small GPU), run any smaller GGUF from Hugging Face with the same launcher. A Qwen3.5 9B in `Q4_K_M` is a ~5.7 GB download:
-
-```bash
-make download REPO=unsloth/Qwen3.5-9B-GGUF FILE=Qwen3.5-9B-Q4_K_M.gguf
-make cli MODEL=models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf CTX=16384
-```
-
-Need disk space? `make list-models` shows what is downloaded, and `make clean-models NAME=UD-IQ4_XS` frees the ~30 GB Qwen4 quant (asks for confirmation first). See [Running other GGUF models](#running-other-gguf-models-eg-a-9b-that-fits-a-16-gb-mac) for how the generic mode works.
 
 ---
 
