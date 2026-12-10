@@ -220,6 +220,7 @@ qwen4-turing-lab/
 │   └── prompts.json                # Curated reasoning, JSON, TypeScript, debug, and Engram tests
 ├── docs/
 │   ├── ARCHITECTURE.md             # Qwen4 MoE + DeltaNet + Engram deep dive & memory hierarchy
+│   ├── KV_CACHE_EXPLORATION.md     # KV IQ4_NL + QSA indexer Q8_0: 128K+ClassLRU (~39 tok/s) & 256K in 6 GB VRAM
 │   ├── PHASE2_VERDICT.md           # Bare-metal roofline report: why ClassLRU wins on x86 vs custom C on ARM NPUs
 │   └── REPLICATE_GUIDE.md          # Adapting to 4 GB–24 GB+ GPUs, Apple Silicon, or other models
 ├── engine/
@@ -236,6 +237,7 @@ qwen4-turing-lab/
 - [x] **Phase 0:** Diagnostics, feasibility estimator, privacy checks, and zero-dependency terminal TUI
 - [x] **Phase 1:** Reproducible `ik_llama.cpp` baseline on GTX 1660 SUPER 6 GB (**31.4 tok/s** decode, **128K context**, **8/8 quality**, Turing SM 7.5 patch + kernel OOM guardrails)
 - [x] **Phase 2:** Bare-metal SM 7.5 roofline PoC (`make roofline`), empirical verdict on custom C/CUDA vs. ARM NPUs ([docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)), and auto-budgeted **ClassLRU VRAM Expert Cache (`cpu-share 0.92`)** unlocking **41.81 tok/s (+79.9%)**
+- [x] **Phase 3 (KV & QSA Indexer):** Auto `iq4_nl` KV + `-ictk q8_0` indexer ([docs/KV_CACHE_EXPLORATION.md](docs/KV_CACHE_EXPLORATION.md)) — cuts 128K KV from **1827 → 997 MiB**, re-enabling ClassLRU at 128K (**37.9–39.3 tok/s**), unlocking **256K in 6 GB VRAM (31.5 tok/s)**, validated **6/6 (100%)** at **66.1K tokens** (`make quality-long`)
 - [ ] **Future Experiments:** Async NVMe Engram prefetch (`io_uring`) & speculative drafting (`DFlash2` / MTP head) evaluation on Turing SM 7.5
 
 ---

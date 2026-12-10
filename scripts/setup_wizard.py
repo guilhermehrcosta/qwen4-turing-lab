@@ -399,18 +399,17 @@ def build_ctx_options(
             out.append((val, f"{desc}{tag_s}"))
         return out, rec_idx
 
-    base_gb = 2.85
+    base_gb = 2.60
     candidates = [
-        ("16384", "16k  (F16) ", 0.44, "+1.2GB ClassLRU cache (~39-41 tok/s!)"),
-        ("32768", "32k  (F16) ", 0.80, "+0.7GB ClassLRU cache (~35-38 tok/s)"),
-        ("65536", "64k  (Q8_0)", 0.95, "+0.6GB ClassLRU cache | sweet spot"),
-        ("131072", "128k (Q8_0)", 1.80, "contexto gigante (~1 GB monitor)"),
+        ("16384", "16k  (F16)   ", 0.44, "+1.4GB ClassLRU cache (~40-42 tok/s!)"),
+        ("32768", "32k  (F16+i8)", 0.78, "+1.0GB ClassLRU cache (~38-40 tok/s)"),
+        ("65536", "64k  (Q8+i8) ", 0.83, "+1.0GB ClassLRU cache (~38-39 tok/s)"),
+        ("131072", "128k (IQ4+i8)", 0.97, "+0.9GB ClassLRU (~37-39 tok/s!) | sweet spot"),
+        ("262144", "256k (IQ4+i8)", 1.88, "contexto ultra-longo na VRAM (~31.5 tok/s)"),
     ]
-    if vram_free_gb >= 6.5:
-        candidates.append(("196608", "192k (Q8_0)", 2.65, "ultra-longo (GPU 8 GB+)"))
 
     opts: List[Tuple[str, str]] = []
-    auto_rec_idx = 2 if vram_free_gb >= 4.7 else 0
+    auto_rec_idx = 3 if vram_free_gb >= 4.7 else 0
 
     default_idx = auto_rec_idx
     for idx, (val, tag, kv_gb, note) in enumerate(candidates):
@@ -765,7 +764,7 @@ def main() -> int:
                 ctx_opts,
                 default_idx=default_ctx_idx,
                 subtitle_lines=[
-                    f"{C_DIM}30/40 camadas sao Gated DeltaNet (estado fixo); >= 64k ativa KV Q8_0 automatico.{C_RESET}"
+                    f"{C_DIM}30/40 camadas sao DeltaNet (fixo); >=128k usa IQ4_NL + -ictk q8_0 (100% em 66k tokens!).{C_RESET}"
                 ],
                 header_block=render_stepper(steps, 2),
             )

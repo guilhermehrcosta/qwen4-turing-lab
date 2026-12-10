@@ -379,7 +379,7 @@ def save_profile_fields(updates: Dict[str, Any]) -> Dict[str, Any]:
     return prof
 
 
-def start_managed_server(model: str, port: int, ctx: int) -> subprocess.Popen:
+def start_managed_server(model: str, port: int, ctx: int, kv_profile: str = "") -> subprocess.Popen:
     log_path = Path("results/_tui_server.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_file = open(log_path, "w", encoding="utf-8")
@@ -393,6 +393,8 @@ def start_managed_server(model: str, port: int, ctx: int) -> subprocess.Popen:
         srv_cmd.extend(["--model", model])
     if ctx > 0:
         srv_cmd.extend(["--ctx", str(ctx)])
+    if kv_profile:
+        srv_cmd.extend(["--kv-profile", kv_profile])
     return subprocess.Popen(srv_cmd, stdout=log_file, stderr=subprocess.STDOUT)
 
 
@@ -482,7 +484,7 @@ def interactive_config_menu(
             "label": "Contexto",
             "options": ctx_opts,
             "selected": ctx_idx,
-            "hint": "Contextos menores liberam mais VRAM para o ClassLRU Cache (+70-80% tok/s!).",
+            "hint": "Cada contexto ja aplica seu melhor combo validado de KV + Indexer + ClassLRU.",
         },
         {
             "id": "cache",
@@ -528,6 +530,7 @@ def interactive_config_menu(
     save_profile_fields(
         {
             "recommended_ctx": new_ctx,
+            "kv_profile": "auto",
             "moe_cache_mode": new_cache,
             "ram_headroom_gb": new_ram,
             "preferred_port": new_port,
@@ -535,7 +538,7 @@ def interactive_config_menu(
         }
     )
     print(
-        f"{C_GREEN}[OK] Salvo:{C_RESET} ctx={new_ctx:,} | MoE Cache={new_cache.upper()} | "
+        f"{C_GREEN}[OK] Salvo:{C_RESET} ctx={new_ctx:,} (KV+LRU auto) | MoE Cache={new_cache.upper()} | "
         f"RAM livre={new_ram:.0f}GB | Think={'ON' if new_think else 'OFF'} | Porta={new_port}"
     )
     return {
@@ -559,6 +562,7 @@ def main() -> int:
     parser.add_argument("--open-browser", action="store_true", help="Abre tambem a interface web no navegador")
     parser.add_argument("--model", default="", help="Vazio = usa quant salvo no perfil")
     parser.add_argument("--ctx", type=int, default=0, help="0 = usa o contexto salvo no perfil")
+    parser.add_argument("--kv-profile", default="", help="Vazio = usa o perfil KV salvo ou auto")
     parser.add_argument("--port", type=int, default=0, help="0 = porta do perfil (8080) ou proxima livre")
     args = parser.parse_args()
 
@@ -591,7 +595,7 @@ def main() -> int:
 
         ctx_label = str(effective_ctx) if effective_ctx > 0 else str(saved_prof.get("recommended_ctx", "auto"))
         print(f"{C_DIM}[INFO] Subindo servidor seguro (ctx={ctx_label}) em {base_url}...{C_RESET}")
-        spawned_proc = start_managed_server(args.model, active_port, effective_ctx)
+        spawned_proc = start_managed_server(args.model, active_port, effective_ctx, kv_profile=args.kv_profile)
         server_up = wait_for_health(opener, base_url, timeout_s=45.0)
         if not server_up:
             print(f"{C_RED}[ERRO] O servidor nao respondeu a tempo. Veja results/_tui_server.log.{C_RESET}")

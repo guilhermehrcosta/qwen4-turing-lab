@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """
-qwen4-turing-lab — Quality & Sanity Evaluation Suite
+qwen4-turing-lab — Quality & Long-Context Degradation Evaluation Suite
 
-Roda prompts determinísticos (temperature=0) contra qualquer endpoint OpenAI-compatible
-(como `llama-server` ou a futura engine custom) para medir degradacao de qualidade
-entre quantizacoes ou engines — velocidade sem fidelidade nao conta!
+Roda prompts deterministicos (temperature=0) contra qualquer endpoint OpenAI-compatible
+(como `llama-server`) para medir degradacao de qualidade entre quantizacoes de modelo,
+quantizacoes de KV cache (-ctk/-ctv) e indexer (-ictk).
+
+Modos disponiveis:
+  --mode short : 8 prompts rapidos de sanidade (eval/prompts.json)
+  --mode long  : 5 sondas de contexto longo (~16k-64k+ tokens) desenhadas para
+                 estressar recall profundo, precisao de K (distratores quase identicos),
+                 rastreamento temporal, multi-hop numerico (V) e debug cross-file
+  --mode all   : executa short + long na mesma rodada
 """
 
 from __future__ import annotations
@@ -20,13 +27,27 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
-def call_chat_api(api_url: str, prompt: str, max_tokens: int, model: str, no_think: bool = True) -> Tuple[str, float, Optional[int]]:
+from long_context_suite import build_long_context_cases  # noqa: E402
+
+
+def call_chat_api(
+    api_url: str,
+    prompt: str,
+    max_tokens: int,
+    model: str,
+    no_think: bool = True,
+    timeout_s: int = 600,
+) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.0,
         "max_tokens": max_tokens,
+        "cache_prompt": True,
     }
     if no_think:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
@@ -41,9 +62,9 @@ def call_chat_api(api_url: str, prompt: str, max_tokens: int, model: str, no_thi
     # Ignora HTTP_PROXY do ambiente quando fala com localhost/127.0.0.1
     if "127.0.0.1" in api_url or "localhost" in api_url:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        resp_ctx = opener.open(req, timeout=180)
+        resp_ctx = opener.open(req, timeout=timeout_s)
     else:
-        resp_ctx = urllib.request.urlopen(req, timeout=180)
+        resp_ctx = urllib.request.urlopen(req, timeout=timeout_s)
     with resp_ctx as resp:
         body = json.loads(resp.read().decode("utf-8"))
     dt = time.perf_counter() - t0
@@ -51,8 +72,25 @@ def call_chat_api(api_url: str, prompt: str, max_tokens: int, model: str, no_thi
     content = (msg.get("content") or "").strip()
     # Remove eventuais tags <think>...</think> se o template nao suportar enable_thinking=False
     content = re.sub(r"<think>.*?</think>\s*", "", content, flags=re.DOTALL).strip()
-    completion_tokens = body.get("usage", {}).get("completion_tokens")
-    return content, dt, completion_tokens
+
+    usage = body.get("usage", {}) or {}
+    timings = body.get("timings", {}) or {}
+
+    prompt_tokens = usage.get("prompt_tokens")
+    completion_tokens = usage.get("completion_tokens")
+    cached_tokens = timings.get("cache_n")
+    prefill_tps = timings.get("prompt_per_second")
+    decode_tps = timings.get("predicted_per_second")
+
+    return {
+        "content": content,
+        "latency_s": dt,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "cached_tokens": cached_tokens,
+        "prefill_tok_s": round(float(prefill_tps), 2) if prefill_tps is not None else None,
+        "decode_tok_s": round(float(decode_tps), 2) if decode_tps is not None else None,
+    }
 
 
 def evaluate_response(case: Dict[str, Any], response: str) -> Tuple[bool, str]:
@@ -90,34 +128,51 @@ def evaluate_response(case: Dict[str, Any], response: str) -> Tuple[bool, str]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Avalia qualidade e coerencia do modelo local")
+    parser = argparse.ArgumentParser(description="Avalia qualidade e degradacao de contexto longo do modelo local")
     parser.add_argument("--api-url", default="http://127.0.0.1:8080/v1/chat/completions")
     parser.add_argument("--model", default="qwen4-35b-a3b")
     parser.add_argument("--suite", default="eval/prompts.json")
+    parser.add_argument("--mode", choices=["short", "long", "all"], default="short")
+    parser.add_argument(
+        "--long-tokens",
+        type=int,
+        default=16384,
+        help="Tamanho alvo (~tokens) do dossie de contexto longo (padrao: 16384)",
+    )
+    parser.add_argument("--timeout", type=int, default=600, help="Timeout HTTP por prompt em segundos")
     parser.add_argument("--label", default="quality-baseline")
     args = parser.parse_args()
 
-    suite_path = Path(args.suite)
-    if not suite_path.exists():
-        print(f"[ERRO] Suite nao encontrada: {suite_path}")
-        return 1
+    cases: List[Dict[str, Any]] = []
+    if args.mode in ("short", "all"):
+        suite_path = Path(args.suite)
+        if not suite_path.exists():
+            print(f"[ERRO] Suite nao encontrada: {suite_path}")
+            return 1
+        cases.extend(json.loads(suite_path.read_text(encoding="utf-8")))
 
-    cases: List[Dict[str, Any]] = json.loads(suite_path.read_text(encoding="utf-8"))
+    if args.mode in ("long", "all"):
+        cases.extend(build_long_context_cases(target_tokens=args.long_tokens))
+
     results = []
     passed = 0
     total_tokens = 0
     total_time = 0.0
+    decode_rates: List[float] = []
+    prefill_rates: List[float] = []
 
-    print(f"[INFO] Rodando {len(cases)} testes de qualidade em {args.api_url}...\n")
+    mode_desc = f"mode={args.mode}" + (f", long_tokens~{args.long_tokens}" if args.mode != "short" else "")
+    print(f"[INFO] Rodando {len(cases)} testes de qualidade ({mode_desc}) em {args.api_url}...\n")
     for case in cases:
         cid = case["id"]
         category = case["category"]
         try:
-            resp, dt, n_tok = call_chat_api(
+            call_res = call_chat_api(
                 args.api_url,
                 case["prompt"],
                 case.get("max_tokens", 256),
                 args.model,
+                timeout_s=args.timeout,
             )
         except urllib.error.HTTPError as exc:
             body_err = exc.read().decode("utf-8", errors="replace")[:500]
@@ -125,8 +180,16 @@ def main() -> int:
             return 1
         except urllib.error.URLError as exc:
             print(f"[ERRO] Nao foi possivel conectar em {args.api_url}: {exc.reason}")
-            print("Suba primeiro o servidor local (ex: make run).")
+            print("Suba primeiro o servidor local (ex: make server).")
             return 1
+
+        resp = call_res["content"]
+        dt = call_res["latency_s"]
+        n_tok = call_res["completion_tokens"]
+        p_tok = call_res["prompt_tokens"]
+        cached = call_res["cached_tokens"]
+        pp_tps = call_res["prefill_tok_s"]
+        tg_tps = call_res["decode_tok_s"]
 
         ok, reason = evaluate_response(case, resp)
         if ok:
@@ -134,32 +197,60 @@ def main() -> int:
         if n_tok:
             total_tokens += n_tok
             total_time += dt
+        if tg_tps is not None:
+            decode_rates.append(tg_tps)
+        if pp_tps is not None:
+            prefill_rates.append(pp_tps)
 
-        tok_s = round(n_tok / dt, 1) if (n_tok and dt > 0) else None
+        eff_tps = tg_tps if tg_tps is not None else (round(n_tok / dt, 1) if (n_tok and dt > 0) else None)
         status_str = "PASS" if ok else "FAIL"
-        print(f"  [{status_str}] {cid:<20} ({category:<14}) | {dt:>5.1f}s | {tok_s or '-'} tok/s | {reason}")
+        ctx_info = f"p={p_tok}" if p_tok is not None else ""
+        if cached:
+            ctx_info += f"(cache={cached})"
+        pp_info = f"pp={pp_tps:.0f}" if pp_tps is not None else ""
+        tg_info = f"tg={eff_tps:.1f}" if eff_tps is not None else "tg=-"
+        print(
+            f"  [{status_str}] {cid:<20} ({category:<15}) | {ctx_info:<18} | {dt:>5.1f}s | "
+            f"{pp_info:<8} {tg_info:<9} | {reason}"
+        )
+        if not ok:
+            snippet = resp.replace("\n", " ")[:220]
+            print(f"         ↳ resposta: {snippet}")
+
         results.append(
             {
                 "id": cid,
                 "category": category,
                 "passed": ok,
                 "reason": reason,
+                "prompt_tokens": p_tok,
+                "cached_tokens": cached,
                 "latency_s": round(dt, 2),
                 "completion_tokens": n_tok,
-                "tok_s": tok_s,
+                "prefill_tok_s": pp_tps,
+                "decode_tok_s": eff_tps,
+                "response_snippet": resp[:300] if not ok else None,
             }
         )
 
     score_pct = round((passed / len(cases)) * 100.0, 1) if cases else 0.0
-    avg_tps = round(total_tokens / total_time, 2) if total_time > 0 else None
+    avg_decode = (
+        round(sum(decode_rates) / len(decode_rates), 2)
+        if decode_rates
+        else (round(total_tokens / total_time, 2) if total_time > 0 else None)
+    )
+    avg_prefill = round(sum(prefill_rates) / len(prefill_rates), 2) if prefill_rates else None
 
     report = {
         "label": args.label,
+        "mode": args.mode,
+        "long_tokens_target": args.long_tokens if args.mode != "short" else None,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "score_passed": passed,
         "score_total": len(cases),
         "score_pct": score_pct,
-        "avg_decode_tok_s": avg_tps,
+        "avg_prefill_tok_s": avg_prefill,
+        "avg_decode_tok_s": avg_decode,
         "cases": results,
     }
 
@@ -169,8 +260,11 @@ def main() -> int:
     out_file.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     print("\n--- RESUMO QUALIDADE ---")
+    print(f"  Modo        : {mode_desc}")
     print(f"  Pontuacao   : {passed}/{len(cases)} ({score_pct}%)")
-    print(f"  Media tok/s : {avg_tps or 'N/A'}")
+    if avg_prefill is not None:
+        print(f"  Prefill med : {avg_prefill} tok/s")
+    print(f"  Decode med  : {avg_decode or 'N/A'} tok/s")
     print(f"  Salvo em    : {out_file}")
     return 0
 
