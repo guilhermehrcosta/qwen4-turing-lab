@@ -1,6 +1,6 @@
 # qwen4-turing-lab
 
-**Run a 56B-parameter MoE model (`Qwen4-35B-A3B` + `20.5B Engram`) at up to 41.8 tok/s (and up to 128K context) on a 6 GB GTX 1660 SUPER + 32 GB RAM + NVMe — with auto-budgeted ClassLRU VRAM expert caching, kernel-level OOM protection, Turing SM 7.5 patches, and a zero-dependency terminal TUI.**
+**Run a 56B-parameter MoE model (`Qwen4-35B-A3B` + `20.5B Engram`) at up to 41.8 tok/s (and up to 256K context) on a 6 GB GTX 1660 SUPER + 32 GB RAM + NVMe — with auto-budgeted ClassLRU VRAM expert caching, kernel-level OOM protection, Turing SM 7.5 patches, and a zero-dependency terminal TUI.**
 
 ---
 
@@ -18,6 +18,13 @@ make chat    # terminal chat — starts and stops the local server for you
 *Real `make chat` session at 128K context on the 6 GB GTX 1660 SUPER (warm page cache; model-load wait trimmed, token streaming is real time).*
 
 Prerequisites (Ubuntu/Debian): `sudo apt install -y cmake ninja-build nvidia-cuda-toolkit libcurl4-openssl-dev`. Prefer a browser? `make web` opens the built-in Web UI, `make full` runs both.
+
+---
+
+## Latest Updates
+
+- **KV `IQ4_NL` + QSA Indexer `Q8_0` (`-ictk q8_0`)** — 128K + ClassLRU (**37.9–39.3 tok/s**), **256K in 6 GB VRAM (31.5 tok/s)**, 6/6 pass at 66.1K tokens (`make big-ctx` / `make quality-long`) · [docs/KV_CACHE_EXPLORATION.md](docs/KV_CACHE_EXPLORATION.md)
+- **Phase 2 Roofline & ClassLRU MoE Cache** — SM 7.5 roofline (`make roofline`) + `classlru` (`cpu-share 0.92`) unlocking **41.8 tok/s (+79.9%)** · [docs/PHASE2_VERDICT.md](docs/PHASE2_VERDICT.md)
 
 ---
 
